@@ -2542,6 +2542,8 @@
       "info": "Informação identificada",
       "context": "Contexto",
       "application": "Possível aplicação",
+      "propertyName": "Empreendimento",
+      "propertyNamePlaceholder": "Nome exato do empreendimento",
       "occurrences": "Vezes identificada",
       "occurrencesShort": "visto {count}×",
       "origin": "Origem",

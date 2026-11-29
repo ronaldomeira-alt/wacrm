@@ -4,7 +4,7 @@ import { loadAiConfig } from './config'
 import { executeAiInference } from './provider-manager'
 import { logAiUsage } from './usage'
 import { buildLearningScanSystemPrompt, buildLearningScanUserPrompt, type LearningScanMessage } from './learning-prompt'
-import { parseLearningScanResult, type LearningCandidate, type LearningConfidence } from './learning-types'
+import { parseLearningScanResult, type LearningCandidate } from './learning-types'
 import {
   LEARNING_INITIAL_WINDOW_DAYS,
   LEARNING_SCAN_MESSAGE_LIMIT,
@@ -13,15 +13,32 @@ import {
 } from './learning-config'
 import { effectiveMessageText } from './message-text'
 import {
-  AUTO_APPLY_MIN_OCCURRENCES,
   applyPropertySubjectiveLearning,
-  meetsAutoApplyThreshold,
 } from './property-learning-apply'
 import {
   findConversationEvidence,
   recordPropertyLearningEvidence,
   resolvePropertyIdentity,
 } from './property-identity'
+import {
+  MAX_LEGACY_REVALIDATION_PER_RUN,
+  evaluatePropertyGate,
+  evidenceSummary,
+  factHashFor,
+  loadLegacyPropertyPendingBatch,
+  loadPropertyEvidenceCorpus,
+  markLegacyRevalidated,
+  persistLearningEvidence,
+  propertyGroupKey,
+  propertyNameGroupKey,
+  readPropertyLearningGateMode,
+  recordLearningAudit,
+  resolveGatePropertyIdentity,
+  type EvidenceCorpus,
+  type GateResult,
+  type LegacyPropertySuggestion,
+  type PropertyGateMode,
+} from './learning-evidence'
 import { inferScopeFromKnowledgeType, type MemoryKnowledgeType, type MemoryScope } from './memory'
 import { consolidateMemory } from './memory-consolidation'
 import type { AiConfig } from './types'
@@ -29,6 +46,8 @@ import type { AiConfig } from './types'
 /** Prompt stays bounded regardless of how big the KB/pending queue gets. */
 const MAX_KNOWN_TITLES = 100
 const TITLE_MAX_LENGTH = 200
+/** Página da fila dedicada de pendências de imóvel (sem o teto de 100). */
+const PROPERTY_PENDING_PAGE_SIZE = 500
 
 function normalizeTitle(s: string): string {
   return s.trim().toLowerCase()
@@ -50,6 +69,22 @@ interface MessageRow {
     ctwa_referral: { source_id?: string } | null
     properties: { name: string } | null
   }
+}
+
+interface PendingPropertyRow {
+  id: string
+  title: string
+  payload: Record<string, unknown>
+  created_at: string
+  last_learning_revalidated_at: string | null
+}
+
+export interface LearningGenerationResult {
+  created: number
+  touched: number
+  autoApproved: number
+  keptPending: number
+  revalidated: number
 }
 
 /** First name only ("Ronaldo Meira" → "Ronaldo") — matches how the scan
@@ -81,11 +116,16 @@ function resolveAgentIdByName(
 /**
  * Scans one account's recent messages (since the last scan) for
  * recurring, consistent patterns worth remembering, and writes each
- * as a `pending` `ai_suggestions` row (category `learning`) — never
- * applied automatically; a human always approves/edits/rejects (see
- * PATCH /api/ai/suggestions/[id]), except the narrow, pre-existing
- * property_subjective auto-apply path below. Never throws: a failing
- * account must not stop the cron from moving on to the next one.
+ * as a `pending` `ai_suggestions` row (category `learning`).
+ *
+ * DEM-008: conhecimento de EMPREENDIMENTO (`scope='property'`) só é
+ * aprovado automaticamente quando o código — nunca a IA — prova a mesma
+ * informação em >= 3 conversas distintas vinculadas ao mesmo imóvel por
+ * `conversations.property_id`, com autoria humana confirmada, suporte
+ * determinístico, sem pergunta/relato/negação e sem dado comercial.
+ * `occurrence_count`/`confidence`/`is_isolated` são sinal de entrada,
+ * nunca prova. Todo o resto permanece pendente para revisão humana.
+ * Escopos global/ad/conversa mantêm o comportamento anterior.
  *
  * Idempotent, backlog-safe cursor: `learning_last_scanned_at` only ever
  * advances to the `created_at` of the LAST message actually read in this
@@ -98,9 +138,19 @@ function resolveAgentIdByName(
 export async function generateLearningSuggestions(
   db: SupabaseClient,
   accountId: string,
-): Promise<{ created: number; touched: number }> {
+): Promise<LearningGenerationResult> {
+  const empty: LearningGenerationResult = {
+    created: 0,
+    touched: 0,
+    autoApproved: 0,
+    keptPending: 0,
+    revalidated: 0,
+  }
+
   const config = await loadAiConfig(db, accountId)
-  if (!config) return { created: 0, touched: 0 }
+  if (!config) return empty
+
+  const gateMode: PropertyGateMode = readPropertyLearningGateMode()
 
   const { data: configRow } = await db
     .from('ai_configs')
@@ -127,21 +177,30 @@ export async function generateLearningSuggestions(
     .limit(LEARNING_SCAN_MESSAGE_LIMIT)
   if (msgError) {
     console.error('[learning generate] failed to load messages:', msgError)
-    return { created: 0, touched: 0 }
+    return empty
   }
 
   const rows = (msgRows ?? []) as unknown as MessageRow[]
   const textRows = rows
     .map((m) => ({ m, text: effectiveMessageText(m) }))
     .filter((r): r is { m: MessageRow; text: string } => r.text !== null)
+
+  let corpus: EvidenceCorpus | null = null
+  async function getCorpus(): Promise<EvidenceCorpus> {
+    if (!corpus) corpus = await loadPropertyEvidenceCorpus(db, accountId)
+    return corpus
+  }
+
+  let revalidated = 0
+
   if (textRows.length === 0) {
-    // Nothing to learn from, but the window itself was fully checked —
-    // advance the cursor so the next run doesn't re-scan empty history.
-    // Safe to jump to "now" here specifically: an empty read means there
-    // was nothing between `since` and now to begin with, so there's
-    // nothing to skip.
+    // Nothing to learn from, but the legacy queue still needs to rotate
+    // (and the window itself was fully checked) — only then advance the
+    // cursor to "now".
+    const result = await revalidateLegacyPropertyQueue()
+    revalidated += result.revalidated
     await db.from('ai_configs').update({ learning_last_scanned_at: new Date().toISOString() }).eq('account_id', accountId)
-    return { created: 0, touched: 0 }
+    return { ...empty, revalidated }
   }
 
   // The cursor for THIS run, regardless of what happens below (parse
@@ -185,8 +244,7 @@ export async function generateLearningSuggestions(
 
   // Whether ANY message informing this batch came from a transcribed
   // voice note (customer or agent) — tags every memory this run produces
-  // as (partly) audio-derived. A per-candidate attribution isn't possible:
-  // the model reasons over the whole batch, not one message at a time.
+  // as (partly) audio-derived.
   const hasAudioEvidence = textRows.some((r) => r.m.content_type === 'audio')
 
   const [{ data: docRows }, { data: pendingRows }] = await Promise.all([
@@ -209,6 +267,59 @@ export async function generateLearningSuggestions(
     ...(docRows ?? []).map((d) => d.title as string),
     ...(pendingRows ?? []).map((r) => r.title as string),
   ].slice(0, MAX_KNOWN_TITLES)
+
+  // ============================================================
+  // Página dedicada de pendências de imóvel (>100, paginada) — a mapa
+  // por título continua servindo só para dedupe de KB (B3).
+  // ============================================================
+  const propertyPending = new Map<string, PendingPropertyRow>()
+  const propertyPendingByName = new Map<string, PendingPropertyRow>()
+  {
+    let from = 0
+    for (;;) {
+      const { data, error } = await db
+        .from('ai_suggestions')
+        .select('id, title, payload, created_at, last_learning_revalidated_at')
+        .eq('account_id', accountId)
+        .eq('category', 'learning')
+        .eq('status', 'pending')
+        .order('created_at', { ascending: true })
+        .range(from, from + PROPERTY_PENDING_PAGE_SIZE - 1)
+      if (error || !data) {
+        if (error) console.error('[learning generate] failed to load property pending page:', error)
+        break
+      }
+      const page = data as unknown as PendingPropertyRow[]
+      for (const row of page) {
+        const payload = (row.payload ?? {}) as Record<string, unknown>
+        if (String(payload.scope ?? '') !== 'property') continue
+        const type = typeof payload.type === 'string' ? payload.type : ''
+        const propertyId = typeof payload.property_id === 'string' ? payload.property_id : null
+        const propertyName = typeof payload.property_name === 'string' ? payload.property_name : null
+        propertyPending.set(
+          propertyGroupKey({
+            accountId,
+            scope: 'property',
+            knowledgeType: type,
+            propertyId,
+            propertyName,
+            title: row.title,
+          }),
+          row,
+        )
+        const nameKey = propertyNameGroupKey({
+          accountId,
+          scope: 'property',
+          knowledgeType: type,
+          propertyName,
+          title: row.title,
+        })
+        if (nameKey) propertyPendingByName.set(nameKey, row)
+      }
+      if (page.length < PROPERTY_PENDING_PAGE_SIZE) break
+      from += PROPERTY_PENDING_PAGE_SIZE
+    }
+  }
 
   const systemPrompt = buildLearningScanSystemPrompt()
   const userPrompt = buildLearningScanUserPrompt({ messages: scanMessages, knownTitles })
@@ -247,16 +358,11 @@ export async function generateLearningSuggestions(
     }
   } catch (err) {
     console.error('[learning generate] provider call failed — will retry this exact window next run:', err)
-    // A transient provider error (timeout, rate limit, network) is worth
-    // retrying against the SAME window — unlike a parse failure, nothing
-    // was actually read from the model, so there's no risk of an
-    // infinite, deterministic re-failure on the same content.
-    return { created: 0, touched: 0 }
+    return empty
   }
 
-  // Lazily resolved account owner — only needed the first time a
-  // property_subjective learning actually crosses the auto-apply
-  // threshold and might need to auto-create a provisional property.
+  // Lazily resolved account owner — only needed by the property_subjective
+  // automatic path.
   let ownerUserId: string | null | undefined
   async function getOwnerUserId(): Promise<string | null> {
     if (ownerUserId === undefined) {
@@ -266,89 +372,369 @@ export async function generateLearningSuggestions(
     return ownerUserId
   }
 
-  /**
-   * A `property_subjective` learning that's high-confidence, non-isolated
-   * (guaranteed by the `c.is_isolated` filter above), and recurring enough
-   * (>= AUTO_APPLY_MIN_OCCURRENCES) gets applied immediately instead of
-   * waiting for manual review — same pipeline as approving it by hand
-   * (suggestions/[id]/route.ts), so a subsequent revert works identically
-   * either way.
-   *
-   * Every other scoped-memory type (business_rule, company_fact,
-   * property_fact, ad_fact, client_preference, ...) also auto-applies, via
-   * consolidateMemory instead of a manual PATCH approve — common knowledge
-   * from Ronaldo/Tatiana/clientes/anúncios enters as evidence without a
-   * human clicking approve (memory-consolidation.ts's own candidate/active
-   * confidence ladder is what keeps a single stray mention from being
-   * treated as fact, not this gate). Human approval stays required only
-   * for the types that never had a scope to begin with (never_rule,
-   * language_style, boundary_suggestion, process_suggestion,
-   * global_knowledge — behavior/policy changes, not knowledge) and for the
-   * genuinely ambiguous case a scope's target can't be resolved safely
-   * (unknown property name, unrecognized ad/conversation id) — see
-   * tryAutoConsolidate below.
-   */
-  async function tryAutoApply(
-    payload: Record<string, unknown>,
-  ): Promise<{ approved: boolean; extra: Record<string, unknown> }> {
-    if (payload.type === 'property_subjective') {
-      const candidate = {
-        confidence: payload.confidence as LearningConfidence,
-        is_isolated: false,
-        occurrence_count: (payload.occurrence_count as number) || 0,
-      }
-      if (!meetsAutoApplyThreshold(candidate)) return { approved: false, extra: {} }
+  let autoApproved = 0
+  let keptPending = 0
 
+  // ============================================================
+  // Gate de imóvel — decisão + aplicação + auditoria
+  // ============================================================
+
+  async function evaluateCandidate(info: string, propertyName: string | null): Promise<GateResult> {
+    const evidenceCorpus = await getCorpus()
+    const identity = await resolveGatePropertyIdentity(db, accountId, info, propertyName)
+    return evaluatePropertyGate({ info, corpus: evidenceCorpus, identity, mode: gateMode })
+  }
+
+  async function applyApprovedProperty(
+    suggestionId: string,
+    knowledgeType: string,
+    info: string,
+    gate: GateResult,
+  ): Promise<Record<string, unknown>> {
+    if (!gate.propertyId) return {}
+    if (knowledgeType === 'property_subjective') {
       const owner = await getOwnerUserId()
-      if (!owner) return { approved: false, extra: {} }
-
-      try {
-        const applied = await applyPropertySubjectiveLearning(db, accountId, config as AiConfig, owner, {
-          propertyName: (payload.property_name as string | null) ?? null,
-          info: payload.info as string,
-        })
-        if (!applied) return { approved: false, extra: {} }
-        return {
-          approved: true,
-          extra: {
-            applied_target: 'property_subjective',
-            applied_property_id: applied.propertyId,
-            previous_subjective_knowledge: applied.previousKnowledge,
-            auto_applied: true,
-            auto_applied_reason: `occurrence_count >= ${AUTO_APPLY_MIN_OCCURRENCES}, confidence high, is_isolated false`,
-          },
-        }
-      } catch (err) {
-        console.error('[learning generate] auto-apply failed:', err)
-        return { approved: false, extra: {} }
+      if (!owner) return {}
+      const applied = await applyPropertySubjectiveLearning(db, accountId, config as AiConfig, owner, {
+        // NUNCA propertyName aqui: re-resolver poderia criar imóvel.
+        propertyId: gate.propertyId,
+        info,
+        verifiedSentences: gate.verifiedSentences.length > 0 ? gate.verifiedSentences : [info],
+      })
+      if (!applied) return {}
+      return {
+        applied_target: 'property_subjective',
+        applied_property_id: applied.propertyId,
+        previous_subjective_knowledge: applied.previousKnowledge,
+        auto_applied: true,
+        auto_applied_reason: 'verified_in_3_linked_conversations',
       }
     }
 
-    // 'language_style' resolves to scope "global" (it's a STYLE_KNOWLEDGE_TYPE
-    // in memory.ts) but suggestions/[id]/route.ts deliberately special-cases
-    // it to ai_configs.team_presentation instead of ai_memories — auto-apply
-    // must mirror that exact routing, not just "has a scope", or the two
-    // paths would send the same learning type to two different homes.
-    const scope = payload.scope as MemoryScope | null
-    if (scope && payload.type !== 'language_style') return tryAutoConsolidate(payload, scope)
-
-    return { approved: false, extra: {} }
+    const supports = gate.evidence.filter((e) => e.support === 'supports')
+    const byConversation = new Map<string, (typeof supports)[number]>()
+    for (const e of supports) if (!byConversation.has(e.conversationId)) byConversation.set(e.conversationId, e)
+    const evidence = Array.from(byConversation.values()).map((e) => ({
+      kind: 'conversation' as const,
+      conversationId: e.conversationId,
+      messageId: e.messageId,
+      agentId: e.agentId,
+      verified: true,
+    }))
+    const result = await consolidateMemory(db, {
+      accountId,
+      scope: 'property',
+      knowledgeType: knowledgeType as MemoryKnowledgeType,
+      title: info.slice(0, TITLE_MAX_LENGTH),
+      content: info,
+      propertyId: gate.propertyId,
+      sourceType: hasAudioEvidence ? 'audio_transcript' : 'learning_scan',
+      evidence,
+      verifiedEvidenceOnly: true,
+      metadata: { learning_origin: 'auto_gate', suggestion_id: suggestionId },
+    })
+    if (!result.memory) return {}
+    return {
+      applied_target: 'memory:property',
+      applied_memory_id: result.memory.id,
+      applied_memory_status: result.memory.status,
+      consolidation_action: result.action,
+      auto_applied: true,
+      auto_applied_reason: 'verified_in_3_linked_conversations',
+    }
   }
 
   /**
-   * Auto-consolidates one scoped-memory candidate straight into
-   * ai_memories via consolidateMemory — no ai_suggestions pending state,
-   * no admin click. Declines (falls back to a 'pending' suggestion for a
-   * human to resolve) only when the scope's required target id isn't
-   * something this scan can trust (property name didn't resolve to a
-   * single safe match, ad/conversation id wasn't one actually seen in this
-   * batch) — a genuine business-decision ambiguity, not something to guess.
+   * Persiste prova + auditoria e promove a pendência a aprovada quando o
+   * gate autoriza. A transição pending→approved é condicional, para nunca
+   * correr com uma aprovação humana nem aprovar duas vezes.
    */
+  async function decideAndApply(
+    suggestionId: string,
+    knowledgeType: string,
+    info: string,
+    gate: GateResult,
+    basePayload: Record<string, unknown>,
+  ): Promise<{ approvedNow: boolean }> {
+    const checkedAt = new Date().toISOString()
+    const summary = evidenceSummary(gate, checkedAt)
+    const payload: Record<string, unknown> = {
+      ...basePayload,
+      property_id: gate.propertyId ?? basePayload.property_id ?? null,
+      learning_evidence: summary,
+    }
+
+    if (gate.propertyId) {
+      await persistLearningEvidence(db, {
+        accountId,
+        suggestionId,
+        propertyId: gate.propertyId,
+        factHash: factHashFor(info),
+        evidence: gate.evidence,
+      })
+    }
+
+    if (gate.decision !== 'auto_approved' || !gate.propertyId) {
+      await db
+        .from('ai_suggestions')
+        .update({ payload })
+        .eq('id', suggestionId)
+        .eq('account_id', accountId)
+        .eq('status', 'pending')
+      await recordLearningAudit(db, {
+        accountId,
+        suggestionId,
+        propertyId: gate.propertyId,
+        knowledgeType,
+        mode: gateMode,
+        decision: 'kept_pending',
+        reason: gate.reason,
+        distinctConversations: gate.distinctConversations,
+        evidenceCount: gate.evidenceCount,
+      })
+      return { approvedNow: false }
+    }
+
+    // Aplica primeiro (idempotente) e só then reivindica o status — assim
+    // um crash entre as duas etapas não perde a aplicação.
+    let extra: Record<string, unknown> = {}
+    try {
+      extra = await applyApprovedProperty(suggestionId, knowledgeType, info, gate)
+    } catch (err) {
+      console.error('[learning generate] property auto-apply failed:', err)
+      // Sem aplicação não há aprovação: mantém pendente (fail-closed).
+      await recordLearningAudit(db, {
+        accountId,
+        suggestionId,
+        propertyId: gate.propertyId,
+        knowledgeType,
+        mode: gateMode,
+        decision: 'kept_pending',
+        reason: 'apply_failed',
+        distinctConversations: gate.distinctConversations,
+        evidenceCount: gate.evidenceCount,
+      })
+      await db
+        .from('ai_suggestions')
+        .update({ payload })
+        .eq('id', suggestionId)
+        .eq('account_id', accountId)
+        .eq('status', 'pending')
+      return { approvedNow: false }
+    }
+    if (!extra.applied_target) {
+      await recordLearningAudit(db, {
+        accountId,
+        suggestionId,
+        propertyId: gate.propertyId,
+        knowledgeType,
+        mode: gateMode,
+        decision: 'kept_pending',
+        reason: 'apply_failed',
+        distinctConversations: gate.distinctConversations,
+        evidenceCount: gate.evidenceCount,
+      })
+      await db
+        .from('ai_suggestions')
+        .update({ payload })
+        .eq('id', suggestionId)
+        .eq('account_id', accountId)
+        .eq('status', 'pending')
+      return { approvedNow: false }
+    }
+
+    const { data: claimed } = await db
+      .from('ai_suggestions')
+      .update({
+        status: 'approved',
+        resolved_at: new Date().toISOString(),
+        resolved_by: null,
+        payload: { ...payload, ...extra },
+      })
+      .eq('id', suggestionId)
+      .eq('account_id', accountId)
+      .eq('status', 'pending')
+      .select('id')
+      .maybeSingle()
+
+    if (!claimed) {
+      // Uma aprovação humana venceu a corrida; a aplicação acima é
+      // idempotente e a auditoria de aprovação humana é a que vale.
+      return { approvedNow: false }
+    }
+
+    await recordLearningAudit(db, {
+      accountId,
+      suggestionId,
+      propertyId: gate.propertyId,
+      knowledgeType,
+      mode: gateMode,
+      decision: 'auto_approved',
+      reason: gate.reason,
+      distinctConversations: gate.distinctConversations,
+      evidenceCount: gate.evidenceCount,
+    })
+    return { approvedNow: true }
+  }
+
+  async function upsertPropertyCandidate(c: LearningCandidate, title: string): Promise<{
+    created: number
+    touched: number
+    approvedNow: boolean
+  }> {
+    const info = c.info.trim()
+    if (!info) return { created: 0, touched: 0, approvedNow: false }
+    const gate = await evaluateCandidate(info, c.property_name ?? null)
+    const knowledgeType = c.type
+    const idKey = propertyGroupKey({
+      accountId,
+      scope: 'property',
+      knowledgeType,
+      propertyId: gate.propertyId,
+      propertyName: c.property_name ?? null,
+      title,
+    })
+    const nameKey = propertyNameGroupKey({
+      accountId,
+      scope: 'property',
+      knowledgeType,
+      propertyName: c.property_name ?? null,
+      title,
+    })
+    const existing = propertyPending.get(idKey) ?? (nameKey ? propertyPendingByName.get(nameKey) : undefined)
+
+    if (existing) {
+      const prevCount =
+        typeof existing.payload?.occurrence_count === 'number'
+          ? (existing.payload.occurrence_count as number)
+          : 1
+      const mergedPayload: Record<string, unknown> = {
+        ...existing.payload,
+        occurrence_count: prevCount + c.occurrence_count,
+        // D2: migra a linha legada para a chave por id quando resolvido.
+        property_id: gate.propertyId ?? existing.payload?.property_id ?? null,
+        property_name: existing.payload?.property_name ?? c.property_name ?? null,
+      }
+      const { approvedNow } = await decideAndApply(existing.id, knowledgeType, info, gate, mergedPayload)
+      // Mantém o mapa coerente para o resto da rodada.
+      propertyPending.set(idKey, { ...existing, payload: mergedPayload })
+      return { created: 0, touched: 1, approvedNow }
+    }
+
+    const basePayload: Record<string, unknown> = {
+      type: c.type,
+      scope: 'property',
+      info,
+      context_summary: c.context_summary,
+      application: c.application,
+      occurrence_count: c.occurrence_count,
+      confidence: c.confidence,
+      property_name: c.property_name ?? null,
+      property_id: gate.propertyId,
+      ad_id: null,
+      conversation_id: null,
+      contact_id: null,
+      agent_name: c.agent_name ?? null,
+      agent_id: null,
+      origin_includes_audio: hasAudioEvidence,
+      origin: 'Detectado automaticamente em conversas recentes',
+    }
+
+    const { data: inserted, error: insertError } = await db
+      .from('ai_suggestions')
+      .insert({
+        account_id: accountId,
+        category: 'learning',
+        title,
+        description: c.context_summary,
+        payload: basePayload,
+        status: 'pending',
+      })
+      .select('id')
+      .single()
+    if (insertError || !inserted) {
+      console.error('[learning generate] insert failed:', insertError)
+      return { created: 0, touched: 0, approvedNow: false }
+    }
+    const suggestionId = (inserted as { id: string }).id
+    propertyPending.set(idKey, {
+      id: suggestionId,
+      title,
+      payload: basePayload,
+      created_at: new Date().toISOString(),
+      last_learning_revalidated_at: null,
+    })
+    if (nameKey) {
+      propertyPendingByName.set(nameKey, {
+        id: suggestionId,
+        title,
+        payload: basePayload,
+        created_at: new Date().toISOString(),
+        last_learning_revalidated_at: null,
+      })
+    }
+    const { approvedNow } = await decideAndApply(suggestionId, knowledgeType, info, gate, basePayload)
+    return { created: 1, touched: 0, approvedNow }
+  }
+
+  /**
+   * Fila legada: até 25 por conta/rodada, ordenada por cursor nulo/mais
+   * antigo e `created_at`. Reaplica a MESMA regra contra as mensagens
+   * originais; sem prova, permanece pendente e anotada.
+   */
+  async function revalidateLegacyPropertyQueue(): Promise<{ revalidated: number }> {
+    const batch: LegacyPropertySuggestion[] = await loadLegacyPropertyPendingBatch(
+      db,
+      accountId,
+      MAX_LEGACY_REVALIDATION_PER_RUN,
+    )
+    let count = 0
+    for (const row of batch) {
+      const info = typeof row.payload.info === 'string' ? row.payload.info.trim() : ''
+      const knowledgeType = typeof row.payload.type === 'string' ? row.payload.type : 'property_fact'
+      if (!info) {
+        await markLegacyRevalidated(db, accountId, row.id)
+        count++
+        continue
+      }
+      try {
+        const gate = await evaluateCandidate(info, row.property_name)
+        await decideAndApply(row.id, knowledgeType, info, gate, row.payload)
+      } catch (err) {
+        console.error('[learning generate] legacy revalidation failed:', err)
+      } finally {
+        await markLegacyRevalidated(db, accountId, row.id)
+      }
+      count++
+    }
+    return { revalidated: count }
+  }
+
+  // Non-property scopes keep the previous behavior (global/ad/conversation).
+  async function resolveScopeTarget(
+    scope: MemoryScope,
+    c: LearningCandidate,
+  ): Promise<{ propertyId: string | null; adId: string | null; conversationId: string | null; contactId: string | null }> {
+    if (scope === 'ad') {
+      const adId = c.ad_id && knownAdIds.has(c.ad_id) ? c.ad_id : null
+      return { propertyId: null, adId, conversationId: null, contactId: null }
+    }
+    if (scope === 'conversation') {
+      const conversationId = c.conversation_id && knownConversationIds.has(c.conversation_id) ? c.conversation_id : null
+      return {
+        propertyId: null,
+        adId: null,
+        conversationId,
+        contactId: conversationId ? contactIdByConversation.get(conversationId) ?? null : null,
+      }
+    }
+    return { propertyId: null, adId: null, conversationId: null, contactId: null }
+  }
+
   async function tryAutoConsolidate(
     payload: Record<string, unknown>,
     scope: MemoryScope,
   ): Promise<{ approved: boolean; extra: Record<string, unknown> }> {
-    const propertyId = (payload.property_id as string | null) ?? null
     const adId = (payload.ad_id as string | null) ?? null
     const conversationId = (payload.conversation_id as string | null) ?? null
     const contactId = (payload.contact_id as string | null) ?? null
@@ -357,18 +743,13 @@ export async function generateLearningSuggestions(
     const info = typeof payload.info === 'string' ? payload.info.trim() : ''
     if (!info) return { approved: false, extra: {} }
 
-    if (scope === 'property' && !propertyId) return { approved: false, extra: {} }
+    if (scope === 'property') return { approved: false, extra: {} } // só pelo gate
+    // language_style tem destino próprio (ai_configs.team_presentation).
+    if (learningType === 'language_style') return { approved: false, extra: {} }
     if (scope === 'ad' && !adId) return { approved: false, extra: {} }
     if (scope === 'conversation' && !conversationId) return { approved: false, extra: {} }
 
     const title = info.slice(0, TITLE_MAX_LENGTH)
-    // Evidence independence keys off the conversation when this candidate
-    // is tied to one (matches how a human approval's evidence is keyed —
-    // see suggestions/[id]/route.ts). GLOBAL/PROPERTY candidates the model
-    // didn't attribute to one specific conversation instead key off this
-    // scan run: two different scan runs are, by construction, two
-    // temporally distinct observations, which is exactly what "independent
-    // evidence" means here.
     const evidence = conversationId
       ? ({ kind: 'conversation', conversationId } as const)
       : ({ kind: 'message', messageId: `learning-scan:${nextCursor}:${normalizeTitle(title)}` } as const)
@@ -380,7 +761,6 @@ export async function generateLearningSuggestions(
         knowledgeType: learningType,
         title,
         content: info,
-        propertyId,
         adId,
         conversationId,
         contactId,
@@ -389,7 +769,7 @@ export async function generateLearningSuggestions(
         evidence,
         metadata: { learning_origin: 'auto_consolidated' },
       })
-      if (!result.memory) return { approved: false, extra: {} } // low-signal content — nothing to apply
+      if (!result.memory) return { approved: false, extra: {} }
 
       return {
         approved: true,
@@ -408,28 +788,23 @@ export async function generateLearningSuggestions(
     }
   }
 
-  // Raw scanned messages, grouped by conversation — feeds the
-  // conversation-evidence ledger below. Kept separate from `scanMessages`
-  // since evidence must be counted per distinct conversation using the
-  // raw text, not the speaker-labeled transcript line.
-  const evidenceRows = textRows.map((r) => ({ conversationId: r.m.conversation_id, text: r.text }))
+  // Raw scanned messages, grouped by conversation — feeds the property
+  // creation-evidence ledger below. DEM-008: só mensagem de agente com
+  // autoria confirmada conta (cliente/Clara/não confirmado não contam).
+  const confirmedAuthorIds = new Set(profiles.map((p) => p.user_id))
+  const evidenceRows = textRows
+    .filter(
+      (r) =>
+        r.m.sender_type === 'agent' &&
+        Boolean(r.m.sender_id) &&
+        confirmedAuthorIds.has(r.m.sender_id as string),
+    )
+    .map((r) => ({ conversationId: r.m.conversation_id, text: r.text }))
 
-  /**
-   * Every `property_subjective` candidate with a name accrues
-   * conversation evidence toward the "is this a real, recurring
-   * empreendimento" bar — regardless of this scan's own is_isolated/
-   * confidence verdict, since a name flagged isolated in one batch can
-   * still be genuinely recurring once several batches are combined.
-   * Skipped entirely once the name already resolves to an existing
-   * property (`safe_match`) — nothing left to prove for it — or is
-   * `ambiguous` between multiple existing properties, since evidence
-   * accumulated under an ambiguous name must never be allowed to spawn
-   * a new property; only a genuine `no_match` accrues evidence.
-   */
   async function maybeRecordPropertyEvidence(c: LearningCandidate): Promise<void> {
-    if (c.type !== 'property_subjective' || !c.property_name) return
+    if (inferScopeFromKnowledgeType(c.type) !== 'property' || !c.property_name) return
     try {
-      const resolution = await resolvePropertyIdentity(db, accountId, c.property_name)
+      const resolution = await resolvePropertyIdentity(db, accountId, c.property_name, { strict: true })
       if (resolution.kind !== 'no_match') return
       const { mentioned, withContext } = findConversationEvidence(evidenceRows, c.property_name)
       if (mentioned.size === 0) return
@@ -437,44 +812,6 @@ export async function generateLearningSuggestions(
     } catch (err) {
       console.error('[learning generate] failed to record property evidence:', err)
     }
-  }
-
-  /**
-   * For a scoped candidate (everything routed to ai_memories once
-   * approved — see suggestions/[id]/route.ts), resolves and validates the
-   * target id the candidate's scope requires, or returns null when it
-   * can't be trusted — in which case the caller must still create the
-   * suggestion (a human can fix the target during review) but never with
-   * a fabricated id.
-   */
-  async function resolveScopeTarget(
-    scope: MemoryScope,
-    c: LearningCandidate,
-  ): Promise<{ propertyId: string | null; adId: string | null; conversationId: string | null; contactId: string | null }> {
-    if (scope === 'property') {
-      if (!c.property_name) return { propertyId: null, adId: null, conversationId: null, contactId: null }
-      const resolution = await resolvePropertyIdentity(db, accountId, c.property_name)
-      return {
-        propertyId: resolution.kind === 'safe_match' ? resolution.propertyId : null,
-        adId: null,
-        conversationId: null,
-        contactId: null,
-      }
-    }
-    if (scope === 'ad') {
-      const adId = c.ad_id && knownAdIds.has(c.ad_id) ? c.ad_id : null
-      return { propertyId: null, adId, conversationId: null, contactId: null }
-    }
-    if (scope === 'conversation') {
-      const conversationId = c.conversation_id && knownConversationIds.has(c.conversation_id) ? c.conversation_id : null
-      return {
-        propertyId: null,
-        adId: null,
-        conversationId,
-        contactId: conversationId ? contactIdByConversation.get(conversationId) ?? null : null,
-      }
-    }
-    return { propertyId: null, adId: null, conversationId: null, contactId: null }
   }
 
   let created = 0
@@ -490,7 +827,18 @@ export async function generateLearningSuggestions(
     if (knownDocTitles.has(normalized)) continue // already in the KB — nothing to suggest
 
     const scope = inferScopeFromKnowledgeType(c.type)
-    const isNewScopedType = scope !== null && c.type !== 'property_subjective'
+
+    // DEM-008: todo conhecimento de empreendimento passa pelo gate.
+    if (scope === 'property') {
+      const outcome = await upsertPropertyCandidate(c, title)
+      created += outcome.created
+      touched += outcome.touched
+      if (outcome.approvedNow) autoApproved++
+      else keptPending++
+      continue
+    }
+
+    const isNewScopedType = scope !== null
     const target = isNewScopedType
       ? await resolveScopeTarget(scope as MemoryScope, c)
       : { propertyId: null, adId: null, conversationId: null, contactId: null }
@@ -507,7 +855,9 @@ export async function generateLearningSuggestions(
         occurrence_count: prevCount + c.occurrence_count,
         property_name: existingPending.payload?.property_name ?? c.property_name ?? null,
       }
-      const { approved, extra } = await tryAutoApply(mergedPayload)
+      const { approved, extra } = scope
+        ? await tryAutoConsolidate(mergedPayload, scope)
+        : { approved: false, extra: {} }
       const update: Record<string, unknown> = { payload: { ...mergedPayload, ...extra } }
       if (approved) {
         update.status = 'approved'
@@ -537,7 +887,9 @@ export async function generateLearningSuggestions(
       origin_includes_audio: hasAudioEvidence,
       origin: 'Detectado automaticamente em conversas recentes',
     }
-    const { approved, extra } = await tryAutoApply(basePayload)
+    const { approved, extra } = scope
+      ? await tryAutoConsolidate(basePayload, scope)
+      : { approved: false, extra: {} }
 
     const { error: insertError } = await db.from('ai_suggestions').insert({
       account_id: accountId,
@@ -555,7 +907,10 @@ export async function generateLearningSuggestions(
     created++
   }
 
+  const legacy = await revalidateLegacyPropertyQueue()
+  revalidated += legacy.revalidated
+
   await db.from('ai_configs').update({ learning_last_scanned_at: nextCursor }).eq('account_id', accountId)
 
-  return { created, touched }
+  return { created, touched, autoApproved, keptPending, revalidated }
 }

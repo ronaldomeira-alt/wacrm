@@ -190,6 +190,27 @@ export interface ApplyPropertySubjectiveResult {
   previousKnowledge: string | null
 }
 
+/** Append determinístico da frase verificada ao texto atual — o caminho
+ *  automático nunca reescreve por LLM (DEM-008 §3.9). Idempotente: frase
+ *  já presente não é duplicada. */
+export function appendVerifiedKnowledge(
+  previous: string | null,
+  verifiedSentences: string | string[],
+): string {
+  const list = (Array.isArray(verifiedSentences) ? verifiedSentences : [verifiedSentences])
+    .map((s) => s.trim())
+    .filter(Boolean)
+  const base = (previous ?? '').trim()
+  let out = base
+  for (const sentence of list) {
+    const normalizedSentence = sentence.toLowerCase().replace(/\s+/g, ' ')
+    const normalizedOut = out.toLowerCase().replace(/\s+/g, ' ')
+    if (normalizedOut.includes(normalizedSentence)) continue
+    out = out ? `${out}\n\n${sentence}` : sentence
+  }
+  return out
+}
+
 /**
  * Determines which property (if any) a `property_subjective` learning
  * applies to — never trusting an externally supplied `propertyId` (LLM
@@ -255,7 +276,15 @@ export async function applyPropertySubjectiveLearning(
   accountId: string,
   config: AiConfig,
   ownerUserId: string,
-  args: { propertyId?: string | null; propertyName?: string | null; info: string },
+  args: {
+    propertyId?: string | null
+    propertyName?: string | null
+    info: string
+    /** DEM-008: no caminho automático, a(s) frase(s) verificada(s)
+     *  aplicada(s) literalmente, sem fusão do LLM. Na aprovação manual,
+     *  omitido → fusão narrativa (comportamento atual). */
+    verifiedSentences?: string[] | null
+  },
 ): Promise<ApplyPropertySubjectiveResult | null> {
   const propId = await resolveTrustedPropertyId(db, accountId, ownerUserId, args)
   if (!propId) return null
@@ -268,7 +297,10 @@ export async function applyPropertySubjectiveLearning(
     .maybeSingle()
 
   const previousKnowledge = (currentCtx?.subjective_knowledge as string | null) || null
-  const fusedKnowledge = await fusePropertySubjectiveKnowledge(config, previousKnowledge, args.info)
+  const fusedKnowledge =
+    args.verifiedSentences && args.verifiedSentences.length > 0
+      ? appendVerifiedKnowledge(previousKnowledge, args.verifiedSentences)
+      : await fusePropertySubjectiveKnowledge(config, previousKnowledge, args.info)
 
   await replacePropertySubjectiveKnowledge(db, accountId, { embeddingsApiKey: config.embeddingsApiKey }, propId, {
     subjectiveKnowledge: fusedKnowledge,

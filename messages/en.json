@@ -2542,6 +2542,8 @@
       "info": "Identified information",
       "context": "Context",
       "application": "Possible application",
+      "propertyName": "Development",
+      "propertyNamePlaceholder": "Exact development name",
       "occurrences": "Times identified",
       "occurrencesShort": "seen {count}×",
       "origin": "Source",

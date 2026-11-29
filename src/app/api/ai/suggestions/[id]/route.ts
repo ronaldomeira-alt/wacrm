@@ -4,9 +4,11 @@ import { hasMinRole } from '@/lib/auth/roles'
 import { checkRateLimit, rateLimitResponse, RATE_LIMITS } from '@/lib/rate-limit'
 import { AI_SUGGESTION_STATUSES } from '@/lib/ai-suggestion-status'
 import { loadAiConfig, loadEmbeddingsKey } from '@/lib/ai/config'
+import { supabaseAdmin } from '@/lib/ai/admin-client'
 import { ingestDocument, replacePropertySubjectiveKnowledge } from '@/lib/ai/knowledge'
 import { applyPropertySubjectiveLearning } from '@/lib/ai/property-learning-apply'
 import { resolvePropertyIdentity } from '@/lib/ai/property-identity'
+import { clearLearningEvidence } from '@/lib/ai/learning-evidence'
 import { setMemoryStatus, inferScopeFromKnowledgeType, type MemoryKnowledgeType } from '@/lib/ai/memory'
 import { consolidateMemory } from '@/lib/ai/memory-consolidation'
 import type { AiSuggestionStatus } from '@/types'
@@ -170,31 +172,87 @@ export async function PATCH(
     // ============================================================
     // EDIT LEARNING SUGGESTION
     // ============================================================
+    let clearLearningCursor = false
     if (
       existing.category === 'learning' &&
       body.learning_edit &&
       typeof body.learning_edit === 'object'
     ) {
       const edit = body.learning_edit as Record<string, unknown>
+      const editInfo =
+        typeof edit.info === 'string' && edit.info.trim() ? edit.info.trim() : null
+      const currentInfo = typeof payload.info === 'string' ? payload.info.trim() : ''
+      const infoChanged = editInfo !== null && editInfo !== currentInfo
+      const wantsPropertyName = 'property_name' in edit
+      const nextPropertyName =
+        typeof edit.property_name === 'string' && edit.property_name.trim()
+          ? edit.property_name.trim()
+          : null
+      const currentPropertyName =
+        typeof payload.property_name === 'string' ? payload.property_name.trim() || null : null
+      const propertyNameChanged = wantsPropertyName && nextPropertyName !== currentPropertyName
+      const touchesEvidence = infoChanged || propertyNameChanged
+      if (wantsPropertyName && !hasMinRole(role, 'admin')) {
+        return bad('Editar o empreendimento exige um administrador da conta', 403)
+      }
       payload = {
         ...payload,
-        ...(typeof edit.info === 'string' && edit.info.trim() ? { info: edit.info.trim() } : {}),
+        ...(editInfo ? { info: editInfo } : {}),
         ...(typeof edit.context_summary === 'string'
           ? { context_summary: edit.context_summary.trim() || null }
           : {}),
         ...(typeof edit.application === 'string'
           ? { application: edit.application.trim() || null }
           : {}),
+        ...(propertyNameChanged
+          ? {
+              property_name: nextPropertyName,
+              // Reavalia a identidade do zero no próximo ciclo.
+              property_id: null,
+            }
+          : {}),
+        ...(touchesEvidence
+          ? { learning_evidence: null }
+          : {}),
+      }
+      if (touchesEvidence) {
+        // Contrato §3.7: edição de info/property_name apaga a prova e o
+        // cursor, para reavaliar pela mesma regra no ciclo seguinte.
+        // learning_evidence só tem policy de leitura; escrita é service_role.
+        await clearLearningEvidence(supabaseAdmin(), accountId, id)
+        clearLearningCursor = true
       }
       const { error: editError } = await supabase
         .from('ai_suggestions')
-        .update({ payload })
+        .update({
+          payload,
+          ...(clearLearningCursor ? { last_learning_revalidated_at: null } : {}),
+        })
         .eq('id', id)
         .eq('account_id', accountId)
       if (editError) {
         console.error('[ai/suggestions PATCH] learning edit error:', editError)
         return bad('Failed to save the edit', 500)
       }
+    }
+
+    // Identidade ambígua nunca é aprovada em silêncio: 409 com candidatos
+    // para o humano escolher.
+    async function identityConflict(candidateIds: string[]) {
+      const { data: candidates } = await supabase
+        .from('properties')
+        .select('id, name')
+        .eq('account_id', accountId)
+        .in('id', candidateIds)
+      return NextResponse.json(
+        {
+          error:
+            'Mais de um empreendimento corresponde a este nome. Escolha o empreendimento correto antes de aprovar.',
+          code: 'identity_ambiguous',
+          candidates: (candidates ?? []).map((p) => ({ id: p.id, name: p.name })),
+        },
+        { status: 409 },
+      )
     }
 
     // ============================================================
@@ -215,8 +273,17 @@ export async function PATCH(
         // Corretor" narrative (never a bullet concatenation) and persists
         // through replacePropertySubjectiveKnowledge, the only correct
         // write path (keeps the indexed RAG copy in sync with the source).
-        const propertyId = typeof payload.property_id === 'string' ? payload.property_id : null
+        let propertyId = typeof payload.property_id === 'string' ? payload.property_id : null
         const propertyName = typeof payload.property_name === 'string' ? payload.property_name : null
+
+        // DEM-008: identidade ambígua jamais aprova sem aplicar.
+        if (!propertyId && propertyName) {
+          const resolution = await resolvePropertyIdentity(supabase, accountId, propertyName, { strict: true })
+          if (resolution.kind === 'ambiguous') {
+            return identityConflict(resolution.candidates.map((c) => c.propertyId))
+          }
+          if (resolution.kind === 'safe_match') propertyId = resolution.propertyId
+        }
 
         try {
           const config = await loadAiConfig(supabase, accountId)
@@ -235,6 +302,10 @@ export async function PATCH(
               applied_property_id: applied.propertyId,
               previous_subjective_knowledge: applied.previousKnowledge,
             }
+          } else if (propertyId || propertyName) {
+            return bad(
+              'Não foi possível identificar com segurança a qual empreendimento este aprendizado se refere. Edite o aprendizado com o nome exato do empreendimento antes de aprovar.',
+            )
           }
         } catch (err) {
           // Same tolerance as the global_knowledge ingest below: the
@@ -350,7 +421,10 @@ export async function PATCH(
         const agentId = typeof payload.agent_id === 'string' ? payload.agent_id : null
 
         if (scope === 'property' && !propertyId && propertyName) {
-          const resolution = await resolvePropertyIdentity(supabase, accountId, propertyName)
+          const resolution = await resolvePropertyIdentity(supabase, accountId, propertyName, { strict: true })
+          if (resolution.kind === 'ambiguous') {
+            return identityConflict(resolution.candidates.map((c) => c.propertyId))
+          }
           if (resolution.kind === 'safe_match') propertyId = resolution.propertyId
         }
 

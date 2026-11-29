@@ -39,16 +39,30 @@ export async function GET(request: Request) {
     .eq('is_active', true)
   if (error) return NextResponse.json({ error: error.message }, { status: 500 })
   if (!activeConfigs || activeConfigs.length === 0) {
-    return NextResponse.json({ accounts_processed: 0, created: 0, touched: 0, deleted_ignored: deletedIgnored })
+    return NextResponse.json({
+      accounts_processed: 0,
+      created: 0,
+      touched: 0,
+      auto_approved: 0,
+      kept_pending: 0,
+      revalidated: 0,
+      deleted_ignored: deletedIgnored,
+    })
   }
 
   let created = 0
   let touched = 0
+  let autoApproved = 0
+  let keptPending = 0
+  let revalidated = 0
   for (const row of activeConfigs) {
     try {
       const result = await generateLearningSuggestions(admin, row.account_id as string)
       created += result.created
       touched += result.touched
+      autoApproved += result.autoApproved
+      keptPending += result.keptPending
+      revalidated += result.revalidated
     } catch (err) {
       console.error('[learning/cron] account', row.account_id, 'failed:', err)
     }
@@ -58,6 +72,9 @@ export async function GET(request: Request) {
     accounts_processed: activeConfigs.length,
     created,
     touched,
+    auto_approved: autoApproved,
+    kept_pending: keptPending,
+    revalidated,
     deleted_ignored: deletedIgnored,
   })
 }

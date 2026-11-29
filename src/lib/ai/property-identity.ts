@@ -167,9 +167,13 @@ export async function resolvePropertyIdentity(
   db: SupabaseClient,
   accountId: string,
   propertyName: string,
+  options: { strict?: boolean } = {},
 ): Promise<PropertyIdentityResolution> {
   const candidateNormalized = normalizeForMatch(propertyName);
   if (!candidateNormalized) return { kind: 'no_match' };
+  // Modo estrito (DEM-008): id de anúncio/nome puramente numérico nunca é
+  // identidade de empreendimento.
+  if (options.strict && /^[0-9 ]+$/.test(candidateNormalized)) return { kind: 'no_match' };
   const candidateCompact = candidateNormalized.replace(/ /g, '');
   const candidateGeneric = isGenericName(candidateNormalized);
 
@@ -200,6 +204,30 @@ export async function resolvePropertyIdentity(
       ambiguousThreshold: generic ? GENERIC_AMBIGUOUS_THRESHOLD : AMBIGUOUS_MATCH_THRESHOLD,
     };
   });
+
+  // Modo estrito (DEM-008): o mesmo nome em mais de um imóvel da conta é
+  // ambiguidade, nunca "o primeiro vence". Nenhuma aprovação automática
+  // pode escolher entre dois.
+  if (options.strict) {
+    const exactMatches = scored.filter((s) => s.exact);
+    const exactIds = Array.from(new Set(exactMatches.map((s) => s.propertyId)));
+    if (exactIds.length > 1) {
+      return {
+        kind: 'ambiguous',
+        candidates: exactMatches.map((s) => ({ propertyId: s.propertyId, score: s.score })),
+      };
+    }
+    if (exactIds.length === 1) {
+      return { kind: 'safe_match', propertyId: exactIds[0], score: 1 };
+    }
+    const plausible = scored.filter((s) => s.score >= s.ambiguousThreshold || s.structurallyPlausible);
+    if (plausible.length === 0) return { kind: 'no_match' };
+    // Um nome que só casa de forma aproximada nunca é identidade segura.
+    return {
+      kind: 'ambiguous',
+      candidates: plausible.map((s) => ({ propertyId: s.propertyId, score: s.score })),
+    };
+  }
 
   scored.sort((a, b) => b.score - a.score);
   const best = scored[0];
