@@ -286,6 +286,16 @@ describe('guarda comercial', () => {
     expect(isCommerciallySensitive('O condomínio tem piscina aquecida e academia.')).toBe(false)
   })
 
+  it('bloqueia R$ mesmo com símbolo (regressão da QA)', () => {
+    expect(isCommerciallySensitive('R$ 250 mil')).toBe(true)
+    expect(isCommerciallySensitive('O apartamento sai por R$ 250 mil.')).toBe(true)
+    expect(isCommerciallySensitive('R$250.000')).toBe(true)
+    expect(isCommerciallySensitive('10% de desconto')).toBe(true)
+    expect(isCommerciallySensitive('250 mil')).toBe(true)
+    expect(isCommerciallySensitive('À vista por 200 mil')).toBe(true)
+    expect(isCommerciallySensitive('Aceita proposta')).toBe(true)
+  })
+
   it('pega preço sem "reais" e condições comuns (B2)', () => {
     expect(isCommerciallySensitive('O imóvel sai por 250 mil')).toBe(true)
     expect(isCommerciallySensitive('Aceita a partir de 250 mil')).toBe(true)
@@ -443,6 +453,24 @@ describe('evaluatePropertyGate', () => {
     })
     expect(result.decision).toBe('auto_approved')
     expect(result.reason).toBe('verified_in_3_conversations')
+  })
+
+  it('QA: info com "R$ 250 mil" em 3 conversas vinculadas NÃO aprova', () => {
+    const info = 'O apartamento sai por R$ 250 mil.'
+    const result = evaluatePropertyGate({
+      info,
+      identity: resolved,
+      corpus: corpus({
+        'prop-lp': [
+          conversation('prop-lp', 'c1', [info]),
+          conversation('prop-lp', 'c2', [info]),
+          conversation('prop-lp', 'c3', [info]),
+        ],
+      }),
+    })
+    expect(result.decision).toBe('kept_pending')
+    expect(result.reason).toBe('commercial_sensitive')
+    expect(result.verifiedSentences).toHaveLength(0)
   })
 
   it('B2: preço na cláusula impede a aprovação e não vira frase gravada', () => {

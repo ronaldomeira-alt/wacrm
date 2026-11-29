@@ -381,9 +381,11 @@ const COMMERCIAL_PATTERNS = [
   /\d+\s*%/,
 ]
 
-/** Dado comercial nunca é aprovado automaticamente (contrato §3.5). */
+/** Dado comercial nunca é aprovado automaticamente (contrato §3.5).
+ *  Roda sobre uma normalização que PRESERVA símbolos ('$', '%'): o
+ *  `normalize` do matcher remove pontuação e deixaria "R$"/"%" inalcançáveis. */
 export function isCommerciallySensitive(info: string): boolean {
-  const normalized = normalize(info).replace(/\s+/g, ' ')
+  const normalized = stripAccents(info.toLowerCase()).replace(/\s+/g, ' ').trim()
   return COMMERCIAL_PATTERNS.some((re) => re.test(normalized))
 }
 
