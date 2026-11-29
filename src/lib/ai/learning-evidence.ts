@@ -79,6 +79,19 @@ const QUESTION_PATTERNS = [
   'voces possuem',
   'tem como',
   'consigo',
+  'quer saber',
+  'querem saber',
+  'gostaria de saber',
+  'gostariam de saber',
+  'sabe se',
+  'sabem se',
+  'me diz se',
+  'me diga se',
+  'me diz',
+  'me diga',
+  'quer entender',
+  'querem entender',
+  'perguntou se',
   'me perguntou',
   'o cliente perguntou',
   'a cliente perguntou',
@@ -239,6 +252,8 @@ function hasNegation(raw: string): boolean {
 function isQuestionOrReport(raw: string): boolean {
   if (raw.includes('?')) return true
   const normalized = normalize(raw)
+  // Qualquer mensagem que comece atribuindo a fala ao cliente é relato.
+  if (/^(o |a |os |as )?clientes?\b/.test(normalized)) return true
   return QUESTION_PATTERNS.some((p) => normalized.includes(p))
 }
 
@@ -278,53 +293,71 @@ function qualifiersPreserved(clause: string, fact: string): boolean {
 }
 
 export const MIN_CLAUSE_COVERAGE = 0.6
+/** Barra mais baixa só para NEGAÇÃO: uma cláusula que nega metade do fato
+ *  ("tem piscina, mas não é aquecida") já é conflito sobre o assunto. */
+export const MIN_NEGATION_COVERAGE = 0.5
 
 export type MessageSupport = 'supports' | 'contradicts' | null
 
+interface MessageEvaluation {
+  support: MessageSupport
+  /** Cláusula (grafia original) que sustenta/contradiz, quando houver. */
+  clause: string | null
+}
+
 /**
- * Decide se UMA mensagem original sustenta o fato:
- *  - pergunta / fala relatada não contam (null);
- *  - negação em QUALQUER ponto da mensagem → `contradicts` (D4);
- *  - escolhe a cláusula de maior cobertura e exige nela cobertura,
- *    todos os números e os qualificadores da fonte.
+ * Régua única da mensagem:
+ *  - pergunta / fala relatada não contam (null); exceção: '?' com negação
+ *    ("Tem piscina? Não.") → `contradicts`;
+ *  - percorre as cláusulas e só considera as que cobrem o fato (cobertura,
+ *    números e qualificadores) e não são comerciais;
+ *  - negação/conflito NA CLÁUSULA DO FATO → `contradicts`; negação em
+ *    cláusula de outro assunto é ignorada (B1);
+ *  - cláusula comercialmente sensível nunca é evidência nem é gravada (B2).
  */
+function evaluateMessage(message: string, fact: string): MessageEvaluation {
+  if (!message.trim() || !fact.trim()) return { support: null, clause: null }
+
+  if (isQuestionOrReport(message)) {
+    if (message.includes('?') && hasNegation(message)) return { support: 'contradicts', clause: null }
+    return { support: null, clause: null }
+  }
+
+  const factForRelation = fact.replace(/[.!?;:]+\s*$/, '')
+  let best: { coverage: number; clause: string } | null = null
+
+  for (const clause of splitClausesRaw(message)) {
+    const coverage = clauseCoverage(clause, fact)
+    if (coverage < MIN_NEGATION_COVERAGE) continue
+    // Negação sobre o mesmo assunto (mesmo que parcial) é conflito, mesmo
+    // que a cláusula não chegue à cobertura de suporte.
+    if (hasNegation(clause)) return { support: 'contradicts', clause }
+    if (coverage < MIN_CLAUSE_COVERAGE) continue
+    if (!numbersSatisfied(clause, fact)) continue
+    if (!qualifiersPreserved(clause, fact)) continue
+    // Preço/condição não é conhecimento estável e não pode ser gravado.
+    if (isCommerciallySensitive(clause)) continue
+    // Reutiliza a régua de consolidação como guarda de conflito, sem exigir
+    // `equivalent` (descrição longa é `unrelated` e continua válida). A
+    // pontuação final do fato é removida: o tokenizer considera o ponto
+    // como parte do token e derrubaria o Jaccard para `unrelated`.
+    if (classifyRelation(clause, factForRelation) === 'conflict') return { support: 'contradicts', clause }
+    if (!best || coverage > best.coverage) best = { coverage, clause }
+  }
+
+  return best ? { support: 'supports', clause: best.clause } : { support: null, clause: null }
+}
+
 /**
  * Devolve a cláusula da mensagem que sustenta o fato (grafia original),
  * ou null. Reaproveita exatamente a régua de `messageSupport`.
  */
 export function bestSupportingClause(message: string, fact: string): string | null {
-  if (messageSupport(message, fact) !== 'supports') return null
-  let best: { coverage: number; clause: string } | null = null
-  for (const clause of splitClausesRaw(message)) {
-    const coverage = clauseCoverage(clause, fact)
-    if (!best || coverage > best.coverage) best = { coverage, clause }
-  }
-  return best && best.coverage >= MIN_CLAUSE_COVERAGE ? best.clause : null
+  return evaluateMessage(message, fact).clause
 }
 
 export function messageSupport(message: string, fact: string): MessageSupport {
-  if (!message.trim() || !fact.trim()) return null
-  // Negação em QUALQUER ponto contamina a mensagem (D4) — inclusive
-  // "Tem piscina? Não.", em que o "?" sozinho seria lido como pergunta.
-  if (hasNegation(message)) return 'contradicts'
-  if (isQuestionOrReport(message)) return null
-
-  // Id de anúncio (8+ dígitos) não é prova e não precisa aparecer; os
-  // demais números do fato, sim.
-  let best: { coverage: number; clause: string } | null = null
-  for (const clause of splitClauses(message)) {
-    const coverage = clauseCoverage(clause, fact)
-    if (!best || coverage > best.coverage) best = { coverage, clause }
-  }
-  if (!best || best.coverage < MIN_CLAUSE_COVERAGE) return null
-  if (!numbersSatisfied(best.clause, fact)) return null
-  if (!qualifiersPreserved(best.clause, fact)) return null
-  // Reutiliza a régua de consolidação como guarda de conflito, sem exigir
-  // `equivalent` (descrição longa é `unrelated` e continua válida). A
-  // pontuação final do fato é removida: o tokenizer considera o ponto
-  // como parte do token e derrubaria o Jaccard para `unrelated`.
-  if (classifyRelation(best.clause, fact.replace(/[.!?;:]+\s*$/, '')) === 'conflict') return 'contradicts'
-  return 'supports'
+  return evaluateMessage(message, fact).support
 }
 
 // ------------------------------------------------------------
@@ -333,10 +366,15 @@ export function messageSupport(message: string, fact: string): MessageSupport {
 
 const COMMERCIAL_PATTERNS = [
   /\br\$\s*\d/,
-  /\b\d[\d.,]*\s*(?:reais|mil reais|milhao|milhoes)\b/,
+  // "250 mil", "1,5 milhão" sem "reais" também são preço.
+  /\b\d[\d.,]*\s*mil\b/,
+  /\b\d[\d.,]*\s*milh(ao|oes)\b/,
+  /\b\d[\d.,]*\s*(?:reais|milhao|milhoes)\b/,
   /\b(preco|precos|valor|valores|tabela de preco)\b/,
   /\bdesconto|abatimento\b/,
   /\b(entrada|sinal|parcela|parcelas|financiamento|financiar|pagamento|condicao de pagamento|fluxo de pagamento)\b/,
+  /\b(a vista|avista)\b/,
+  /\b(proposta|negociavel|negociaveis|negociacao|permuta)\b/,
   /\b(promocao|oferta especial|ultimas unidades|ultima unidade|unidades restantes)\b/,
   /\b(disponibilidade|disponivel|indisponivel|reservado|reservada|vendido|vendida|esgotado)\b/,
   /\b(fgts|caixa economica|juros|taxa de juros|ipca|correcao monetaria)\b/,
@@ -370,9 +408,10 @@ export interface EvidenceConversation {
 export interface EvidenceCorpus {
   byProperty: Map<string, EvidenceConversation[]>
   profiles: { userId: string; fullName: string }[]
-  /** true quando a conta tem ao menos uma mensagem de agente com autoria
-   *  confirmada em profiles — caso contrário, `no_confirmed_authors`. */
-  hasConfirmedAuthors: boolean
+  /** true quando a CONTA tem ao menos um profile. Sem profiles não há
+   *  autoria confirmável (`no_confirmed_authors`); com profiles e sem
+   *  mensagem confirmada no imóvel, o motivo é `insufficient_evidence:0`. */
+  hasProfiles: boolean
 }
 
 interface CorpusRow {
@@ -396,15 +435,13 @@ export async function loadPropertyEvidenceCorpus(
   db: SupabaseClient,
   accountId: string,
 ): Promise<EvidenceCorpus> {
-  const empty: EvidenceCorpus = { byProperty: new Map(), profiles: [], hasConfirmedAuthors: false }
-
   const { data: profileRows, error: profileError } = await db
     .from('profiles')
     .select('user_id, full_name')
     .eq('account_id', accountId)
   if (profileError) {
     console.error('[learning evidence] failed to load profiles:', profileError)
-    return empty
+    return { byProperty: new Map(), profiles: [], hasProfiles: false }
   }
   const profiles = ((profileRows ?? []) as { user_id: string; full_name: string }[]).map((p) => ({
     userId: p.user_id,
@@ -412,29 +449,41 @@ export async function loadPropertyEvidenceCorpus(
   }))
   const profileIds = new Set(profiles.map((p) => p.userId))
 
-  const { data: msgRows, error: msgError } = await db
-    .from('messages')
-    .select(
-      'id, conversation_id, sender_type, sender_id, content_type, content_text, transcript_text, created_at, conversations!inner(account_id, property_id)',
-    )
-    .eq('conversations.account_id', accountId)
-    .eq('sender_type', 'agent')
-    .order('created_at', { ascending: true })
-    .limit(10000)
-  if (msgError) {
-    console.error('[learning evidence] failed to load agent messages:', msgError)
-    return { ...empty, profiles }
+  // Paginação por `range` com desempate por id: nada de teto fixo que
+  // truncaria em silêncio (A1). O filtro de vínculo é feito no banco.
+  const PAGE_SIZE = 1000
+  const msgRows: CorpusRow[] = []
+  let from = 0
+  for (;;) {
+    const { data, error } = await db
+      .from('messages')
+      .select(
+        'id, conversation_id, sender_type, sender_id, content_type, content_text, transcript_text, created_at, conversations!inner(account_id, property_id)',
+      )
+      .eq('conversations.account_id', accountId)
+      .not('conversations.property_id', 'is', null)
+      .eq('sender_type', 'agent')
+      .order('created_at', { ascending: true })
+      .order('id', { ascending: true })
+      .range(from, from + PAGE_SIZE - 1)
+    if (error) {
+      // Fail-closed: sem corpus não há prova; a rodada não aprova nada.
+      console.error('[learning evidence] failed to load agent messages:', error)
+      return { byProperty: new Map(), profiles, hasProfiles: profiles.length > 0 }
+    }
+    const page = (data ?? []) as unknown as CorpusRow[]
+    msgRows.push(...page)
+    if (page.length < PAGE_SIZE) break
+    from += PAGE_SIZE
   }
 
   const byProperty = new Map<string, Map<string, EvidenceConversation>>()
-  let hasConfirmedAuthors = false
-  for (const row of (msgRows ?? []) as unknown as CorpusRow[]) {
+  for (const row of msgRows) {
     const propertyId = row.conversations?.property_id ?? null
     if (!propertyId) continue
     if (!row.sender_id || !profileIds.has(row.sender_id)) continue
     const text = effectiveMessageText(row)
     if (!text) continue
-    hasConfirmedAuthors = true
     let conversations = byProperty.get(propertyId)
     if (!conversations) {
       conversations = new Map()
@@ -458,7 +507,7 @@ export async function loadPropertyEvidenceCorpus(
   for (const [propertyId, conversations] of byProperty) {
     grouped.set(propertyId, Array.from(conversations.values()))
   }
-  return { byProperty: grouped, profiles, hasConfirmedAuthors }
+  return { byProperty: grouped, profiles, hasProfiles: profiles.length > 0 }
 }
 
 // ------------------------------------------------------------
@@ -646,7 +695,7 @@ export function evaluatePropertyGate(args: {
   if (isCommerciallySensitive(info)) return emptyResult('commercial_sensitive', propertyId)
   if (identity.kind === 'ambiguous') return emptyResult('identity_ambiguous', null)
   if (identity.kind === 'no_match') return emptyResult('identity_ambiguous', null)
-  if (!corpus.hasConfirmedAuthors) return emptyResult('no_confirmed_authors', propertyId)
+  if (!corpus.hasProfiles) return emptyResult('no_confirmed_authors', propertyId)
 
   const conversations = corpus.byProperty.get(propertyId!) ?? []
   const evidence: VerifiedEvidence[] = []
@@ -899,13 +948,6 @@ export async function loadLegacyPropertyPendingBatch(
   accountId: string,
   limit = MAX_LEGACY_REVALIDATION_PER_RUN,
 ): Promise<LegacyPropertySuggestion[]> {
-  const propertyTypes = [
-    'property_subjective',
-    'property_fact',
-    'property_sales_argument',
-    'property_objection',
-    'property_market_insight',
-  ]
   const { data, error } = await db
     .from('ai_suggestions')
     .select('id, title, payload, created_at, last_learning_revalidated_at')
@@ -914,7 +956,7 @@ export async function loadLegacyPropertyPendingBatch(
     .eq('status', 'pending')
     // Empurra o recorte para o banco: sem isso, 25 linhas de outros tipos
     // poderiam consumir a página e a fila de imóvel nunca giraria.
-    .or(`payload->>scope.eq.property,payload->>type.in.(${propertyTypes.join(',')})`)
+    .or('payload->>scope.eq.property,payload->>type.like.property_*')
     .order('last_learning_revalidated_at', { ascending: true, nullsFirst: true })
     .order('created_at', { ascending: true })
     .limit(limit)

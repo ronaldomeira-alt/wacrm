@@ -49,6 +49,8 @@ function fakeDb(seed: Record<string, Record<string, unknown>[]> = {}) {
     let lim: number | null = null
     const matched = () => {
       let rows = rowsFor(table).filter((r) => filters.every((f) => f(r)))
+      const range = (api as { __range?: [number, number] }).__range
+      if (range) rows = rows.slice(range[0], range[1] + 1)
       if (orders.length > 0) {
         rows = [...rows].sort((a, b) => {
           for (const order of orders) {
@@ -78,7 +80,14 @@ function fakeDb(seed: Record<string, Record<string, unknown>[]> = {}) {
         return api
       },
       limit(n: number) { lim = n; return api },
-      range() { return api },
+      not(field: string, _op: string, value: unknown) {
+        filters.push((r) => fieldValue(r, field) !== value)
+        return api
+      },
+      range(from: number, to: number) {
+        ;(api as { __range?: [number, number] }).__range = [from, to]
+        return api
+      },
       maybeSingle() { return Promise.resolve({ data: matched()[0] ?? null, error: null }) },
       single() { const r = matched()[0] ?? null; return Promise.resolve({ data: r, error: r ? null : new Error('nf') }) },
       then(resolve: (v: { data: unknown[]; error: null }) => void) {
@@ -138,10 +147,11 @@ function conversation(
 }
 
 function corpus(byProperty: Record<string, EvidenceConversation[]>, opts: { authors?: boolean } = {}): EvidenceCorpus {
+  const profiles = opts.authors === false ? [] : [{ userId: AGENT, fullName: 'Ronaldo' }]
   return {
     byProperty: new Map(Object.entries(byProperty)),
-    profiles: opts.authors === false ? [] : [{ userId: AGENT, fullName: 'Ronaldo' }],
-    hasConfirmedAuthors: opts.authors !== false,
+    profiles,
+    hasProfiles: profiles.length > 0,
   }
 }
 
@@ -198,11 +208,37 @@ describe('messageSupport (janela de cláusula, D1)', () => {
     expect(messageSupport('Ele falou que o condomínio tem piscina aquecida.', FACT)).toBeNull()
   })
 
-  it('negação em qualquer ponto da mensagem vira conflict (D4)', () => {
+  it('negação só conflita quando está na cláusula do fato (B1)', () => {
     expect(messageSupport('Tem piscina? Não.', FACT)).toBe('contradicts')
-    expect(messageSupport('Tem piscina aquecida. Não é coberta.', FACT)).toBe('contradicts')
+    expect(messageSupport('Não tem piscina aquecida.', FACT)).toBe('contradicts')
+    // negação de outro assunto não contamina o fato
+    expect(messageSupport('Não tem vaga, mas a piscina é aquecida.', FACT)).toBe('supports')
+    expect(messageSupport('Não consegui falar com ele, mas a piscina é aquecida.', FACT)).toBe('supports')
+    expect(messageSupport('Tem piscina aquecida. Não é coberta.', FACT)).toBe('supports')
     // falso negativo conhecido, registrado na calibração
     expect(messageSupport('Sem dúvida tem piscina aquecida.', FACT)).toBe('contradicts')
+  })
+
+  it('pergunta sem negação continua null; pergunta+negação conflita (B1)', () => {
+    expect(messageSupport('Tem piscina? Sim.', FACT)).toBeNull()
+    expect(messageSupport('Tem piscina aquecida?', FACT)).toBeNull()
+    expect(messageSupport('Tem piscina? Não.', FACT)).toBe('contradicts')
+  })
+
+  it('cláusula comercial não é evidência nem frase gravável (B2)', () => {
+    expect(messageSupport('Tem 3 quartos por R$ 250 mil.', 'Tem 3 quartos.')).toBeNull()
+    expect(messageSupport('Tem 3 quartos por 250 mil.', 'Tem 3 quartos.')).toBeNull()
+    expect(messageSupport('Tem 3 quartos à vista.', 'Tem 3 quartos.')).toBeNull()
+    expect(bestSupportingClause('Tem 3 quartos por R$ 250 mil.', 'Tem 3 quartos.')).toBeNull()
+    expect(messageSupport('Tem 3 quartos.', 'Tem 3 quartos.')).toBe('supports')
+  })
+
+  it('fala relatada em forma de dúvida não conta (B3)', () => {
+    expect(messageSupport('O cliente quer saber se tem piscina aquecida.', FACT)).toBeNull()
+    expect(messageSupport('Gostaria de saber se tem piscina aquecida.', FACT)).toBeNull()
+    expect(messageSupport('Me diz se tem piscina aquecida.', FACT)).toBeNull()
+    expect(messageSupport('Sabe se tem piscina aquecida?', FACT)).toBeNull()
+    expect(messageSupport('Cliente perguntou do condomínio.', FACT)).toBeNull()
   })
 
   it('qualificador não pode ser descartado', () => {
@@ -248,6 +284,14 @@ describe('guarda comercial', () => {
 
   it('não bloqueia conhecimento estável', () => {
     expect(isCommerciallySensitive('O condomínio tem piscina aquecida e academia.')).toBe(false)
+  })
+
+  it('pega preço sem "reais" e condições comuns (B2)', () => {
+    expect(isCommerciallySensitive('O imóvel sai por 250 mil')).toBe(true)
+    expect(isCommerciallySensitive('Aceita a partir de 250 mil')).toBe(true)
+    expect(isCommerciallySensitive('À vista por 200 mil')).toBe(true)
+    expect(isCommerciallySensitive('Aceita proposta')).toBe(true)
+    expect(isCommerciallySensitive('Valor negociável')).toBe(true)
   })
 
   it('não confunde número solto de apartamento com 5xx/erro', () => {
@@ -384,6 +428,40 @@ describe('evaluatePropertyGate', () => {
     expect(result.reason).toBe('conflict')
   })
 
+  it('B1: negação de outro assunto em uma conversa não impede a aprovação', () => {
+    const result = evaluatePropertyGate({
+      info: FACT,
+      identity: resolved,
+      corpus: corpus({
+        'prop-lp': [
+          conversation('prop-lp', 'c1', ['A piscina é aquecida.']),
+          conversation('prop-lp', 'c2', ['Condomínio com piscina aquecida e academia.']),
+          conversation('prop-lp', 'c3', ['Tem piscina aquecida.']),
+          conversation('prop-lp', 'c4', ['Não consegui falar com ele ontem.']),
+        ],
+      }),
+    })
+    expect(result.decision).toBe('auto_approved')
+    expect(result.reason).toBe('verified_in_3_conversations')
+  })
+
+  it('B2: preço na cláusula impede a aprovação e não vira frase gravada', () => {
+    const result = evaluatePropertyGate({
+      info: 'Tem 3 quartos.',
+      identity: resolved,
+      corpus: corpus({
+        'prop-lp': [
+          conversation('prop-lp', 'c1', ['Tem 3 quartos por R$ 250 mil.']),
+          conversation('prop-lp', 'c2', ['Tem 3 quartos por 250 mil.']),
+          conversation('prop-lp', 'c3', ['Tem 3 quartos à vista.']),
+        ],
+      }),
+    })
+    expect(result.decision).toBe('kept_pending')
+    expect(result.reason).toBe('insufficient_evidence:0')
+    expect(result.verifiedSentences).toHaveLength(0)
+  })
+
   it('A8: dado comercial permanece pendente mesmo com 3 conversas', () => {
     const result = evaluatePropertyGate({
       info: 'O valor é R$ 250 mil e tem desconto.',
@@ -408,6 +486,16 @@ describe('evaluatePropertyGate', () => {
     })
     expect(result.decision).toBe('kept_pending')
     expect(result.reason).toBe('identity_ambiguous')
+  })
+
+  it('M1: conta com profiles mas sem mensagem confirmada no imóvel → insufficient_evidence:0', () => {
+    const result = evaluatePropertyGate({
+      info: FACT,
+      identity: resolved,
+      corpus: corpus({}),
+    })
+    expect(result.decision).toBe('kept_pending')
+    expect(result.reason).toBe('insufficient_evidence:0')
   })
 
   it('A23: conta sem profiles/autoria confirmável não aprova', () => {
@@ -596,7 +684,26 @@ describe('loadPropertyEvidenceCorpus', () => {
     const conversations = result.byProperty.get('prop-lp') ?? []
     expect(conversations).toHaveLength(1)
     expect(conversations[0].messages.map((m) => m.id)).toEqual(['ok'])
-    expect(result.hasConfirmedAuthors).toBe(true)
+    expect(result.hasProfiles).toBe(true)
+  })
+
+  it('pagina o corpus inteiro (sem teto fixo) e filtra conversas sem property_id no banco', async () => {
+    const total = 1001
+    const messages = Array.from({ length: total }, (_, i) => messageRow({
+      id: `m-${String(i).padStart(4, '0')}`,
+      conversation_id: `c-${i}`,
+      content_text: 'Tem piscina aquecida.',
+      created_at: `2026-01-01T00:00:${String(i % 60).padStart(2, '0')}Z`,
+    }))
+    messages.push(messageRow({ id: 'sem-vinculo', conversation_id: 'c-x', conversations: { account_id: ACCOUNT, property_id: null } }))
+    const { db } = fakeDb({
+      profiles: [{ account_id: ACCOUNT, user_id: AGENT, full_name: 'Ronaldo' }],
+      messages,
+    })
+    const result = await loadPropertyEvidenceCorpus(db, ACCOUNT)
+    const conversations = result.byProperty.get('prop-lp') ?? []
+    const loaded = conversations.reduce((acc, c) => acc + c.messages.length, 0)
+    expect(loaded).toBe(total)
   })
 
   it('conta sem profiles não tem autoria confirmável', async () => {
@@ -605,7 +712,7 @@ describe('loadPropertyEvidenceCorpus', () => {
       messages: [messageRow({})],
     })
     const result = await loadPropertyEvidenceCorpus(db, ACCOUNT)
-    expect(result.hasConfirmedAuthors).toBe(false)
+    expect(result.hasProfiles).toBe(false)
     expect(result.byProperty.size).toBe(0)
   })
 })

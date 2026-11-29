@@ -309,7 +309,7 @@ beforeEach(() => {
   mocks.loadPropertyEvidenceCorpus.mockReset().mockResolvedValue({
     byProperty: new Map(),
     profiles: DEFAULT_PROFILES,
-    hasConfirmedAuthors: true,
+    hasProfiles: true,
   });
   mocks.resolveGatePropertyIdentity.mockReset().mockResolvedValue({
     kind: 'resolved',
@@ -901,6 +901,76 @@ describe('generateLearningSuggestions', () => {
     await generateLearningSuggestions(db, 'account-1');
     expect(inserted).toHaveLength(1);
     expect((inserted[0].payload as Record<string, unknown>).scope).toBe('property');
+  });
+
+  it('encontra a pendência de imóvel além das 100 primeiras (página dedicada paginada)', async () => {
+    const rows = Array.from({ length: 620 }, (_, i) => ({
+      id: `s${i}`,
+      title: `Fato ${i}`,
+      payload: {
+        type: 'property_fact',
+        scope: 'property',
+        info: `Fato ${i}`,
+        property_name: 'Live Park',
+        occurrence_count: 1,
+      },
+    }));
+    // alvo na segunda página (>500)
+    rows[600] = {
+      id: 's600',
+      title: 'Tem piscina na cobertura.',
+      payload: {
+        type: 'property_fact',
+        scope: 'property',
+        info: 'Tem piscina na cobertura.',
+        property_name: 'Live Park',
+        occurrence_count: 1,
+      },
+    };
+    const { db, inserted } = fakeDb({ messages: BASE_MESSAGES, pendingLearnings: rows });
+    mocks.generateOpenAi.mockResolvedValue(
+      scanResponse([
+        {
+          type: 'property_fact',
+          info: 'Tem piscina na cobertura.',
+          confidence: 'high',
+          is_isolated: false,
+          property_name: 'Live Park',
+        },
+      ]),
+    );
+    const result = await generateLearningSuggestions(db, 'account-1');
+    expect(result).toMatchObject({ created: 0, touched: 1 });
+    expect(inserted).toHaveLength(0);
+  });
+
+  it('roda a revalidação legada dentro do gerador mesmo sem mensagem nova', async () => {
+    mocks.loadLegacyPropertyPendingBatch.mockResolvedValue([
+      {
+        id: 'legacy-1',
+        title: 'Fato legado',
+        payload: {
+          type: 'property_fact',
+          scope: 'property',
+          info: 'Tem piscina aquecida.',
+          property_name: 'Live Park',
+          occurrence_count: 6,
+        },
+        created_at: '2026-01-01T00:00:00Z',
+        last_learning_revalidated_at: null,
+        property_name: 'Live Park',
+      },
+    ]);
+    const { db } = fakeDb({ messages: [] });
+    const result = await generateLearningSuggestions(db, 'account-1');
+    expect(mocks.loadLegacyPropertyPendingBatch).toHaveBeenCalledWith(db, 'account-1', 25);
+    expect(mocks.markLegacyRevalidated).toHaveBeenCalledWith(db, 'account-1', 'legacy-1');
+    expect(mocks.recordLearningAudit).toHaveBeenCalledWith(
+      db,
+      expect.objectContaining({ suggestionId: 'legacy-1', decision: 'kept_pending' }),
+    );
+    expect(result.revalidated).toBe(1);
+    expect(result.created).toBe(0);
   });
 
   it('does not re-suggest something already in the knowledge base', async () => {

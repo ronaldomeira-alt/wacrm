@@ -285,6 +285,7 @@ export async function generateLearningSuggestions(
         .eq('category', 'learning')
         .eq('status', 'pending')
         .order('created_at', { ascending: true })
+        .order('id', { ascending: true })
         .range(from, from + PROPERTY_PENDING_PAGE_SIZE - 1)
       if (error || !data) {
         if (error) console.error('[learning generate] failed to load property pending page:', error)
