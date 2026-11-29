@@ -290,6 +290,7 @@ describe('guarda comercial', () => {
     expect(isCommerciallySensitive('R$ 250 mil')).toBe(true)
     expect(isCommerciallySensitive('O apartamento sai por R$ 250 mil.')).toBe(true)
     expect(isCommerciallySensitive('R$250.000')).toBe(true)
+    expect(isCommerciallySensitive('R$ 500')).toBe(true)
     expect(isCommerciallySensitive('10% de desconto')).toBe(true)
     expect(isCommerciallySensitive('250 mil')).toBe(true)
     expect(isCommerciallySensitive('À vista por 200 mil')).toBe(true)
