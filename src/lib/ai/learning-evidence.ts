@@ -307,8 +307,9 @@ interface MessageEvaluation {
 
 /**
  * Régua única da mensagem:
- *  - pergunta / fala relatada nunca conta (null) — nem como conflito:
- *    "Você viu o contrato? Não chegou ainda." não pode contaminar o fato;
+ *  - pergunta / fala relatada não sustenta; resposta curta NEGATIVA sobre o
+ *    mesmo fato ("Tem piscina? Não.") conflita, mas "não sei"/incerteza e
+ *    negação de outro assunto não;
  *  - percorre as cláusulas e só considera as que cobrem o fato (cobertura,
  *    números e qualificadores) e não são comerciais;
  *  - negação/conflito NA CLÁUSULA DO FATO → `contradicts`; negação em
@@ -319,8 +320,23 @@ function evaluateMessage(message: string, fact: string): MessageEvaluation {
   if (!message.trim() || !fact.trim()) return { support: null, clause: null }
 
   if (isQuestionOrReport(message)) {
-    // Pergunta ou fala relatada nunca é prova — nem conflito. Negação fora
-    // dela pode ser de outro assunto ("Você viu o contrato? Não chegou").
+    // Pergunta não sustenta; a RESPOSTA curta negativa sobre o mesmo fato
+    // conflita. Só olha antes/depois do primeiro '?', nunca a mensagem
+    // inteira (uma negação de outro assunto não contamina o fato).
+    const qIndex = message.indexOf('?')
+    if (qIndex === -1) return { support: null, clause: null }
+    const questionPart = message.slice(0, qIndex)
+    if (clauseCoverage(questionPart, fact) < MIN_CLAUSE_COVERAGE) return { support: null, clause: null }
+    const answer = normalize(message.slice(qIndex + 1))
+    if (!answer) return { support: null, clause: null }
+    // Incerteza ("não sei", "não lembro") não é contradição.
+    if (/\b(nao sei|nao sabemos|nao lembro|nao lembramos|nao tenho certeza|nao temos certeza)\b/.test(answer)) {
+      return { support: null, clause: null }
+    }
+    const firstTokens = answer.split(' ').filter(Boolean).slice(0, 3)
+    if (firstTokens.some((t) => NEGATION_TOKENS.has(t))) {
+      return { support: 'contradicts', clause: null }
+    }
     return { support: null, clause: null }
   }
 

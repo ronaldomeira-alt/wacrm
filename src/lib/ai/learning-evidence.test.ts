@@ -209,8 +209,7 @@ describe('messageSupport (janela de cláusula, D1)', () => {
   })
 
   it('negação só conflita quando está na cláusula do fato (B1)', () => {
-    // pergunta/resposta curta não é conflito: falta de prova, não divergência
-    expect(messageSupport('Tem piscina? Não.', FACT)).toBeNull()
+    expect(messageSupport('Tem piscina? Não.', 'Tem piscina.')).toBe('contradicts')
     expect(messageSupport('Não tem piscina aquecida.', FACT)).toBe('contradicts')
     // negação de outro assunto não contamina o fato
     expect(messageSupport('Não tem vaga, mas a piscina é aquecida.', FACT)).toBe('supports')
@@ -220,10 +219,14 @@ describe('messageSupport (janela de cláusula, D1)', () => {
     expect(messageSupport('Sem dúvida tem piscina aquecida.', FACT)).toBe('contradicts')
   })
 
-  it('pergunta/relato sempre null; negação de outro assunto não conflita', () => {
+  it('resposta negativa conflita; incerteza e pergunta de outro assunto não', () => {
     expect(messageSupport('Tem piscina? Sim.', FACT)).toBeNull()
     expect(messageSupport('Tem piscina aquecida?', FACT)).toBeNull()
-    expect(messageSupport('Tem piscina? Não.', FACT)).toBeNull()
+    expect(messageSupport('Tem piscina? Não.', 'Tem piscina.')).toBe('contradicts')
+    expect(messageSupport('Tem piscina aquecida? Não, só academia.', FACT)).toBe('contradicts')
+    expect(messageSupport('Tem piscina aquecida? Não sei.', FACT)).toBeNull()
+    expect(messageSupport('Tem piscina aquecida? Não lembro.', FACT)).toBeNull()
+    expect(messageSupport('Tem piscina aquecida? Sim, todas.', FACT)).toBeNull()
     expect(messageSupport('Você viu o contrato? Não chegou ainda.', FACT)).toBeNull()
   })
 
@@ -645,14 +648,31 @@ describe('evaluatePropertyGate', () => {
           conversation('prop-lp', 'c1', ['Tem piscina aquecida?']),
           conversation('prop-lp', 'c2', ['O cliente perguntou se tem piscina aquecida.']),
           conversation('prop-lp', 'c3', ['Tem piscina aquecida.']),
-          conversation('prop-lp', 'c4', ['Tem piscina? Não.']),
+          conversation('prop-lp', 'c4', ['Tem piscina aquecida? Não, só academia.']),
         ],
       }),
     })
     expect(result.decision).toBe('kept_pending')
-    // A20: pergunta+negação não é conflito — fica sem prova
-    expect(result.reason).toBe('insufficient_evidence:1')
+    // A20: a resposta negativa sobre o mesmo fato conflita
+    expect(result.reason).toBe('conflict')
     expect(result.distinctConversations).toBe(1)
+  })
+
+  it('pergunta-resposta negativa em 1 de 4 conversas impede a aprovação', () => {
+    const result = evaluatePropertyGate({
+      info: FACT,
+      identity: resolved,
+      corpus: corpus({
+        'prop-lp': [
+          conversation('prop-lp', 'c1', ['A piscina é aquecida.']),
+          conversation('prop-lp', 'c2', ['Condomínio com piscina aquecida e academia.']),
+          conversation('prop-lp', 'c3', ['Tem piscina aquecida em todas as unidades.']),
+          conversation('prop-lp', 'c4', ['Tem piscina aquecida? Não, só academia.']),
+        ],
+      }),
+    })
+    expect(result.decision).toBe('kept_pending')
+    expect(result.reason).toBe('conflict')
   })
 
   it('A30/A31 pela decisão completa', () => {
