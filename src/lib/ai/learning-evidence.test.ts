@@ -172,6 +172,18 @@ describe('messageSupport (janela de cláusula, D1)', () => {
     expect(messageSupport('Tem 3 quartos e tres suites.', 'Tem três quartos e 3 suítes.')).toBe('supports')
   })
 
+  it('singulariza plurais irregulares (andares/andar, suítes/suíte)', () => {
+    expect(messageSupport('O prédio tem 12 andar.', 'Tem 12 andares.')).toBe('supports')
+    expect(messageSupport('Tem 2 suite.', 'Tem 2 suítes.')).toBe('supports')
+    expect(messageSupport('O hotel tem 3 andar.', 'Tem 3 andares.')).toBe('supports')
+  })
+
+  it('usa classifyRelation como guarda de conflito depois da cláusula', () => {
+    // todos os números aparecem, cobertura 1.0, mas a ordem/valor do
+    // atributo diverge: 3 quartos e 2 suítes vs 2 quartos e 3 suítes.
+    expect(messageSupport('Tem 3 quartos e 2 suítes.', 'Tem 2 quartos e 3 suítes.')).toBe('contradicts')
+  })
+
   it('exige todos os números do fato', () => {
     expect(messageSupport('Tem 2 quartos.', 'Tem 3 quartos.')).toBeNull()
     expect(messageSupport('Tem 3 quartos.', 'Tem 3 quartos.')).toBe('supports')

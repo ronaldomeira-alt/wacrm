@@ -824,9 +824,12 @@ export async function generateLearningSuggestions(
 
     const title = c.info.slice(0, TITLE_MAX_LENGTH)
     const normalized = normalizeTitle(title)
-    if (knownDocTitles.has(normalized)) continue // already in the KB — nothing to suggest
 
     const scope = inferScopeFromKnowledgeType(c.type)
+
+    // DEM-008 §3.6: conhecimento global existente NÃO suprime fato de
+    // empreendimento — o skip da KB vale só para escopos não-imóvel.
+    if (scope !== 'property' && knownDocTitles.has(normalized)) continue // already in the KB — nothing to suggest
 
     // DEM-008: todo conhecimento de empreendimento passa pelo gate.
     if (scope === 'property') {

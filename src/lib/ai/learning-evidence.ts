@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import type { SupabaseClient } from '@supabase/supabase-js'
 
 import { effectiveMessageText } from './message-text'
+import { classifyRelation } from './memory-consolidation'
 import { normalizeForMatch } from './property-identity'
 
 // ============================================================
@@ -176,7 +177,21 @@ export function numbersClose(a: number, b: number): boolean {
   return diff <= tolerance
 }
 
+/** Plurais irregulares comuns que a regra do "s" final não reduz
+ *  corretamente ("andares"→"andare", "hoteis"→"hotei"). */
+const IRREGULAR_PLURALS: Record<string, string> = {
+  andares: 'andar',
+  suites: 'suite',
+  paineis: 'painel',
+  hoteis: 'hotel',
+  moveis: 'movel',
+  variaveis: 'variavel',
+  possiveis: 'possivel',
+}
+
 function singularize(token: string): string {
+  const irregular = IRREGULAR_PLURALS[token]
+  if (irregular) return irregular
   if (token.length > 3 && token.endsWith('s')) return token.slice(0, -1)
   return token
 }
@@ -304,6 +319,11 @@ export function messageSupport(message: string, fact: string): MessageSupport {
   if (!best || best.coverage < MIN_CLAUSE_COVERAGE) return null
   if (!numbersSatisfied(best.clause, fact)) return null
   if (!qualifiersPreserved(best.clause, fact)) return null
+  // Reutiliza a régua de consolidação como guarda de conflito, sem exigir
+  // `equivalent` (descrição longa é `unrelated` e continua válida). A
+  // pontuação final do fato é removida: o tokenizer considera o ponto
+  // como parte do token e derrubaria o Jaccard para `unrelated`.
+  if (classifyRelation(best.clause, fact.replace(/[.!?;:]+\s*$/, '')) === 'conflict') return 'contradicts'
   return 'supports'
 }
 

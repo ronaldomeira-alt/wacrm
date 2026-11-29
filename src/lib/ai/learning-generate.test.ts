@@ -862,6 +862,27 @@ describe('generateLearningSuggestions', () => {
     });
   });
 
+  it('não suprime fato de empreendimento só porque o mesmo texto existe na KB global', async () => {
+    const { db, inserted } = fakeDb({
+      messages: BASE_MESSAGES,
+      knownDocTitles: ['Tem piscina na cobertura.'],
+    });
+    mocks.generateOpenAi.mockResolvedValue(
+      scanResponse([
+        {
+          type: 'property_fact',
+          info: 'Tem piscina na cobertura.',
+          confidence: 'high',
+          is_isolated: false,
+          property_name: 'Live Park',
+        },
+      ]),
+    );
+    await generateLearningSuggestions(db, 'account-1');
+    expect(inserted).toHaveLength(1);
+    expect((inserted[0].payload as Record<string, unknown>).scope).toBe('property');
+  });
+
   it('does not re-suggest something already in the knowledge base', async () => {
     const { db, inserted } = fakeDb({
       messages: BASE_MESSAGES,
