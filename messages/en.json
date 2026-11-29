@@ -2544,6 +2544,8 @@
       "application": "Possible application",
       "propertyName": "Development",
       "propertyNamePlaceholder": "Exact development name",
+      "propertyNameHint": "Used to apply this learning to the right development.",
+      "identityAmbiguous": "More than one development matches this name. Choose one:",
       "occurrences": "Times identified",
       "occurrencesShort": "seen {count}×",
       "origin": "Source",

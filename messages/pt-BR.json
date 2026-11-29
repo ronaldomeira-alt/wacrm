@@ -2544,6 +2544,8 @@
       "application": "Possível aplicação",
       "propertyName": "Empreendimento",
       "propertyNamePlaceholder": "Nome exato do empreendimento",
+      "propertyNameHint": "Usado para aplicar este aprendizado ao empreendimento certo.",
+      "identityAmbiguous": "Mais de um empreendimento corresponde a este nome. Escolha um:",
       "occurrences": "Vezes identificada",
       "occurrencesShort": "visto {count}×",
       "origin": "Origem",

@@ -192,7 +192,7 @@ export async function PATCH(
         typeof payload.property_name === 'string' ? payload.property_name.trim() || null : null
       const propertyNameChanged = wantsPropertyName && nextPropertyName !== currentPropertyName
       const touchesEvidence = infoChanged || propertyNameChanged
-      if (wantsPropertyName && !hasMinRole(role, 'admin')) {
+      if (propertyNameChanged && !hasMinRole(role, 'admin')) {
         return bad('Editar o empreendimento exige um administrador da conta', 403)
       }
       payload = {

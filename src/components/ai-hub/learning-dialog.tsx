@@ -62,6 +62,7 @@ export function LearningDialog({
   const [contextSummary, setContextSummary] = useState(payload.context_summary ?? '');
   const [application, setApplication] = useState(payload.application ?? '');
   const [propertyName, setPropertyName] = useState(payload.property_name ?? '');
+  const [identityCandidates, setIdentityCandidates] = useState<{ id: string; name: string }[]>([]);
 
   const learningType = LEARNING_TYPES.includes(payload.type as (typeof LEARNING_TYPES)[number])
     ? (payload.type as (typeof LEARNING_TYPES)[number])
@@ -85,7 +86,13 @@ export function LearningDialog({
           }),
         });
         const data = await res.json().catch(() => ({}));
-        if (!res.ok) throw new Error(data?.error || 'Failed');
+        if (!res.ok) {
+          if (res.status === 409 && Array.isArray(data?.candidates)) {
+            setIdentityCandidates(data.candidates as { id: string; name: string }[]);
+          }
+          throw new Error(data?.error || 'Failed');
+        }
+        setIdentityCandidates([]);
 
         if (extra.status === 'approved') {
           toast.success(t('approved'));
@@ -133,12 +140,18 @@ export function LearningDialog({
               />
             </div>
             <div className="space-y-1">
-              <Label className="text-xs">{t('propertyName')}</Label>
+              <Label className="text-xs" htmlFor="learning-property-name">{t('propertyName')}</Label>
               <Input
+                id="learning-property-name"
                 value={propertyName}
                 onChange={(e) => setPropertyName(e.target.value)}
                 placeholder={t('propertyNamePlaceholder')}
+                aria-describedby="learning-property-name-hint"
+                maxLength={120}
               />
+              <p id="learning-property-name-hint" className="text-xs text-muted-foreground">
+                {t('propertyNameHint')}
+              </p>
             </div>
             <div className="space-y-1">
               <Label className="text-xs">{t('application')}</Label>
@@ -190,6 +203,17 @@ export function LearningDialog({
                 </div>
               )}
             </div>
+          </div>
+        )}
+
+        {identityCandidates.length > 0 && (
+          <div role="alert" className="rounded-md border border-destructive/40 bg-destructive/5 p-3 text-xs">
+            <p className="font-medium">{t('identityAmbiguous')}</p>
+            <ul className="mt-1 list-disc pl-4">
+              {identityCandidates.map((candidate) => (
+                <li key={candidate.id}>{candidate.name}</li>
+              ))}
+            </ul>
           </div>
         )}
 
