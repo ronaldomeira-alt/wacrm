@@ -307,8 +307,8 @@ interface MessageEvaluation {
 
 /**
  * Régua única da mensagem:
- *  - pergunta / fala relatada não contam (null); exceção: '?' com negação
- *    ("Tem piscina? Não.") → `contradicts`;
+ *  - pergunta / fala relatada nunca conta (null) — nem como conflito:
+ *    "Você viu o contrato? Não chegou ainda." não pode contaminar o fato;
  *  - percorre as cláusulas e só considera as que cobrem o fato (cobertura,
  *    números e qualificadores) e não são comerciais;
  *  - negação/conflito NA CLÁUSULA DO FATO → `contradicts`; negação em
@@ -319,7 +319,8 @@ function evaluateMessage(message: string, fact: string): MessageEvaluation {
   if (!message.trim() || !fact.trim()) return { support: null, clause: null }
 
   if (isQuestionOrReport(message)) {
-    if (message.includes('?') && hasNegation(message)) return { support: 'contradicts', clause: null }
+    // Pergunta ou fala relatada nunca é prova — nem conflito. Negação fora
+    // dela pode ser de outro assunto ("Você viu o contrato? Não chegou").
     return { support: null, clause: null }
   }
 

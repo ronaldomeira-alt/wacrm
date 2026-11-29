@@ -209,7 +209,8 @@ describe('messageSupport (janela de cláusula, D1)', () => {
   })
 
   it('negação só conflita quando está na cláusula do fato (B1)', () => {
-    expect(messageSupport('Tem piscina? Não.', FACT)).toBe('contradicts')
+    // pergunta/resposta curta não é conflito: falta de prova, não divergência
+    expect(messageSupport('Tem piscina? Não.', FACT)).toBeNull()
     expect(messageSupport('Não tem piscina aquecida.', FACT)).toBe('contradicts')
     // negação de outro assunto não contamina o fato
     expect(messageSupport('Não tem vaga, mas a piscina é aquecida.', FACT)).toBe('supports')
@@ -219,10 +220,11 @@ describe('messageSupport (janela de cláusula, D1)', () => {
     expect(messageSupport('Sem dúvida tem piscina aquecida.', FACT)).toBe('contradicts')
   })
 
-  it('pergunta sem negação continua null; pergunta+negação conflita (B1)', () => {
+  it('pergunta/relato sempre null; negação de outro assunto não conflita', () => {
     expect(messageSupport('Tem piscina? Sim.', FACT)).toBeNull()
     expect(messageSupport('Tem piscina aquecida?', FACT)).toBeNull()
-    expect(messageSupport('Tem piscina? Não.', FACT)).toBe('contradicts')
+    expect(messageSupport('Tem piscina? Não.', FACT)).toBeNull()
+    expect(messageSupport('Você viu o contrato? Não chegou ainda.', FACT)).toBeNull()
   })
 
   it('cláusula comercial não é evidência nem frase gravável (B2)', () => {
@@ -648,7 +650,8 @@ describe('evaluatePropertyGate', () => {
       }),
     })
     expect(result.decision).toBe('kept_pending')
-    expect(result.reason).toBe('conflict')
+    // A20: pergunta+negação não é conflito — fica sem prova
+    expect(result.reason).toBe('insufficient_evidence:1')
     expect(result.distinctConversations).toBe(1)
   })
 
