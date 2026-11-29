@@ -148,6 +148,11 @@ export interface MemoryEvidence {
   agentId?: string | null
   ref?: string | null
   note?: string | null
+  /** DEM-008: true quando a evidência foi verificada pelo scan
+   *  determinístico (ou é humana/oficial, que já nascem verificadas).
+   *  No modo automático de imóvel, só evidência verificada conta para
+   *  ativar a memória. Ausente = humano/oficial conta; scan não conta. */
+  verified?: boolean
   recordedAt: string
 }
 

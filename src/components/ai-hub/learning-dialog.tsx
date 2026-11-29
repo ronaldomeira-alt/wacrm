@@ -9,6 +9,7 @@ import { canEditSettings } from '@/lib/auth/roles';
 import { Button } from '@/components/ui/button';
 import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
+import { Input } from '@/components/ui/input';
 import {
   Dialog,
   DialogContent,
@@ -24,6 +25,7 @@ interface LearningPayload {
   info?: string;
   context_summary?: string | null;
   application?: string | null;
+  property_name?: string | null;
   occurrence_count?: number;
   origin?: string | null;
 }
@@ -59,6 +61,8 @@ export function LearningDialog({
   const [info, setInfo] = useState(payload.info ?? suggestion.title);
   const [contextSummary, setContextSummary] = useState(payload.context_summary ?? '');
   const [application, setApplication] = useState(payload.application ?? '');
+  const [propertyName, setPropertyName] = useState(payload.property_name ?? '');
+  const [identityCandidates, setIdentityCandidates] = useState<{ id: string; name: string }[]>([]);
 
   const learningType = LEARNING_TYPES.includes(payload.type as (typeof LEARNING_TYPES)[number])
     ? (payload.type as (typeof LEARNING_TYPES)[number])
@@ -77,11 +81,18 @@ export function LearningDialog({
               info,
               context_summary: contextSummary,
               application,
+              property_name: propertyName.trim() || null,
             },
           }),
         });
         const data = await res.json().catch(() => ({}));
-        if (!res.ok) throw new Error(data?.error || 'Failed');
+        if (!res.ok) {
+          if (res.status === 409 && Array.isArray(data?.candidates)) {
+            setIdentityCandidates(data.candidates as { id: string; name: string }[]);
+          }
+          throw new Error(data?.error || 'Failed');
+        }
+        setIdentityCandidates([]);
 
         if (extra.status === 'approved') {
           toast.success(t('approved'));
@@ -96,13 +107,14 @@ export function LearningDialog({
           setEditing(false);
           onResolved();
         }
-      } catch {
-        toast.error(t('actionError'));
+      } catch (err) {
+        const message = err instanceof Error && err.message && err.message !== 'Failed' ? err.message : null;
+        toast.error(message ?? t('actionError'));
       } finally {
         setBusy(false);
       }
     },
-    [suggestion.id, info, contextSummary, application, t, onResolved, onOpenChange],
+    [suggestion.id, info, contextSummary, application, propertyName, t, onResolved, onOpenChange],
   );
 
   return (
@@ -128,6 +140,20 @@ export function LearningDialog({
               />
             </div>
             <div className="space-y-1">
+              <Label className="text-xs" htmlFor="learning-property-name">{t('propertyName')}</Label>
+              <Input
+                id="learning-property-name"
+                value={propertyName}
+                onChange={(e) => setPropertyName(e.target.value)}
+                placeholder={t('propertyNamePlaceholder')}
+                aria-describedby="learning-property-name-hint"
+                maxLength={120}
+              />
+              <p id="learning-property-name-hint" className="text-xs text-muted-foreground">
+                {t('propertyNameHint')}
+              </p>
+            </div>
+            <div className="space-y-1">
               <Label className="text-xs">{t('application')}</Label>
               <Textarea
                 value={application}
@@ -146,6 +172,12 @@ export function LearningDialog({
               <div>
                 <p className="text-xs font-medium text-muted-foreground">{t('context')}</p>
                 <p className="text-foreground">{contextSummary}</p>
+              </div>
+            )}
+            {propertyName && (
+              <div>
+                <p className="text-xs font-medium text-muted-foreground">{t('propertyName')}</p>
+                <p className="text-foreground">{propertyName}</p>
               </div>
             )}
             {application && (
@@ -171,6 +203,17 @@ export function LearningDialog({
                 </div>
               )}
             </div>
+          </div>
+        )}
+
+        {identityCandidates.length > 0 && (
+          <div role="alert" className="rounded-md border border-destructive/40 bg-destructive/5 p-3 text-xs">
+            <p className="font-medium">{t('identityAmbiguous')}</p>
+            <ul className="mt-1 list-disc pl-4">
+              {identityCandidates.map((candidate) => (
+                <li key={candidate.id}>{candidate.name}</li>
+              ))}
+            </ul>
           </div>
         )}
 

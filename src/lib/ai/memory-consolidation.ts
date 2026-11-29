@@ -73,17 +73,36 @@ function isCountable(e: MemoryEvidence): boolean {
   return e.kind !== 'system'
 }
 
+/** DEM-008: evidência humana/oficial nasce verificada; evidência de scan
+ *  só conta quando o gate a marcou explicitamente. */
+export function isVerifiedEvidence(e: MemoryEvidence): boolean {
+  return e.verified ?? (e.kind === 'human' || e.kind === 'official')
+}
+
 /** Appends `next`, deduping by evidenceSignature — a duplicate signature
- *  is dropped (never re-counted), matching an existing entry is a no-op. */
+ *  is dropped (never re-counted), matching an existing entry is a
+ *  no-op. When the existing duplicate was unverified and the incoming one
+ *  was verified, the entry is upgraded (DEM-008). */
 function dedupEvidence(existing: MemoryEvidence[], next: MemoryEvidence): { merged: MemoryEvidence[]; wasNew: boolean } {
-  const seen = new Set(existing.map(evidenceSignature))
+  const seen = new Map(existing.map((e) => [evidenceSignature(e), e]))
   const sig = evidenceSignature(next)
-  if (seen.has(sig)) return { merged: existing, wasNew: false }
+  const current = seen.get(sig)
+  if (current) {
+    if (isVerifiedEvidence(next) && !isVerifiedEvidence(current)) {
+      return {
+        merged: existing.map((e) => (evidenceSignature(e) === sig ? { ...e, verified: true } : e)),
+        wasNew: false,
+      }
+    }
+    return { merged: existing, wasNew: false }
+  }
   return { merged: [...existing, next], wasNew: true }
 }
 
-function distinctSignatureCount(evidence: MemoryEvidence[]): number {
-  return new Set(evidence.filter(isCountable).map(evidenceSignature)).size
+function distinctSignatureCount(evidence: MemoryEvidence[], verifiedOnly = false): number {
+  return new Set(
+    evidence.filter((e) => isCountable(e) && (!verifiedOnly || isVerifiedEvidence(e))).map(evidenceSignature),
+  ).size
 }
 
 function distinctConversationCount(evidence: MemoryEvidence[]): number {
@@ -97,8 +116,9 @@ function distinctConversationCount(evidence: MemoryEvidence[]): number {
 export function evaluateConsolidation(
   scope: MemoryScope,
   evidence: MemoryEvidence[],
+  opts: { verifiedOnly?: boolean } = {},
 ): { status: 'active' | 'candidate'; confidence: MemoryConfidence } {
-  const n = distinctSignatureCount(evidence)
+  const n = distinctSignatureCount(evidence, opts.verifiedOnly ?? false)
 
   // CONVERSATION facts are already isolated by conversation_id — no
   // multi-confirmation bar to clear (spec §4).
@@ -107,7 +127,8 @@ export function evaluateConsolidation(
   if (scope === 'global') {
     // Stricter bar: needs evidence across >= 2 distinct conversations,
     // not just 3 same-conversation mentions (spec §4: "seja mais rigoroso").
-    if (n >= 3 && distinctConversationCount(evidence) >= 2) return { status: 'active', confidence: 'high' }
+    const counting = opts.verifiedOnly ? evidence.filter(isVerifiedEvidence) : evidence
+    if (n >= 3 && distinctConversationCount(counting) >= 2) return { status: 'active', confidence: 'high' }
     if (n >= 2) return { status: 'candidate', confidence: 'medium' }
     return { status: 'candidate', confidence: 'low' }
   }
@@ -272,8 +293,15 @@ export interface ConsolidateMemoryArgs {
   agentId?: string | null
   sourceType: MemorySourceType
   sourceMessageId?: string | null
-  /** This occurrence's evidence — one call = one observation. */
-  evidence: Omit<MemoryEvidence, 'recordedAt'> & { recordedAt?: string }
+  /** This occurrence's evidence — one call = one observation. DEM-008
+   *  permite a lista inteira de evidências verificadas (uma por conversa)
+   *  numa única chamada, para o caminho automático ativar a memória em
+   *  vez de ficar em `candidate` com contador 1. */
+  evidence:
+    | (Omit<MemoryEvidence, 'recordedAt'> & { recordedAt?: string })
+    | (Omit<MemoryEvidence, 'recordedAt'> & { recordedAt?: string })[]
+  /** No modo automático de imóvel conta só evidência verificada. */
+  verifiedEvidenceOnly?: boolean
   metadata?: Record<string, unknown>
 }
 
@@ -299,17 +327,21 @@ export async function consolidateMemory(
 ): Promise<ConsolidateResult> {
   if (isLowSignalContent(args.content)) return { action: 'skipped_low_signal', memory: null }
 
-  const evidence: MemoryEvidence = {
-    kind: args.evidence.kind,
-    conversationId: args.evidence.conversationId ?? null,
-    messageId: args.evidence.messageId ?? null,
-    agentId: args.evidence.agentId ?? null,
-    ref: args.evidence.ref ?? null,
-    note: args.evidence.note ?? null,
-    recordedAt: args.evidence.recordedAt ?? new Date().toISOString(),
-  }
+  const evidenceList: MemoryEvidence[] = (Array.isArray(args.evidence) ? args.evidence : [args.evidence]).map(
+    (e) => ({
+      kind: e.kind,
+      conversationId: e.conversationId ?? null,
+      messageId: e.messageId ?? null,
+      agentId: e.agentId ?? null,
+      ref: e.ref ?? null,
+      note: e.note ?? null,
+      verified: e.verified,
+      recordedAt: e.recordedAt ?? new Date().toISOString(),
+    }),
+  )
+  const listArgs: ConsolidateMemoryArgs = { ...args, evidence: evidenceList }
 
-  const group = await loadConsolidationGroup(db, args)
+  const group = await loadConsolidationGroup(db, listArgs)
   const active = group.filter((m) => m.status === 'active')
   const candidates = group.filter((m) => m.status === 'candidate')
   const conflicts = group.filter((m) => m.status === 'conflict')
@@ -317,15 +349,15 @@ export async function consolidateMemory(
   // 1. Equivalent to something already known (active or still-candidate)?
   for (const existing of [...active, ...candidates]) {
     if (classifyRelation(existing.content, args.content) === 'equivalent') {
-      return reinforceMemory(db, args, existing, evidence)
+      return reinforceMemory(db, listArgs, existing, evidenceList)
     }
   }
 
   // 2. Conflicts with the currently-trusted ACTIVE fact?
   const conflictingActive = active.find((existing) => classifyRelation(existing.content, args.content) === 'conflict')
   if (conflictingActive) {
-    if (evidence.kind === 'official') {
-      return replaceWithOfficialSource(db, args, conflictingActive, evidence)
+    if (evidenceList.some((e) => e.kind === 'official')) {
+      return replaceWithOfficialSource(db, listArgs, conflictingActive, evidenceList[0])
     }
 
     const existingConflict = conflicts.find(
@@ -334,15 +366,15 @@ export async function consolidateMemory(
         classifyRelation(c.content, args.content) === 'equivalent',
     )
     if (existingConflict) {
-      const reinforced = await reinforceMemory(db, args, existingConflict, evidence)
+      const reinforced = await reinforceMemory(db, listArgs, existingConflict, evidenceList)
       if (!reinforced.memory) return reinforced
-      return maybePromoteConflict(db, args, reinforced.memory, conflictingActive)
+      return maybePromoteConflict(db, listArgs, reinforced.memory, conflictingActive)
     }
-    return createConflictCandidate(db, args, conflictingActive, evidence)
+    return createConflictCandidate(db, listArgs, conflictingActive, evidenceList)
   }
 
   // 3. Genuinely new knowledge.
-  return createFreshMemory(db, args, evidence)
+  return createFreshMemory(db, listArgs, evidenceList)
 }
 
 // ------------------------------------------------------------
@@ -374,26 +406,31 @@ async function reinforceMemory(
   db: SupabaseClient,
   args: ConsolidateMemoryArgs,
   existing: MemoryRow,
-  evidence: MemoryEvidence,
+  incoming: MemoryEvidence[],
 ): Promise<ConsolidateResult> {
-  const { merged } = dedupEvidence(existing.evidence, evidence)
+  let merged = existing.evidence
+  for (const e of incoming) merged = dedupEvidence(merged, e).merged
   const wasCandidate = existing.status === 'candidate'
   // A 'conflict' row never graduates to 'active'/'candidate' through this
   // generic path — it only ever becomes the active memory via
   // maybePromoteConflict, which also has to move its content into the
   // ORIGINAL active row and historize what it replaces. Here it just
   // accumulates evidence while staying a 'conflict' row.
-  const { status, confidence } =
+  const evaluated =
     existing.status === 'conflict'
       ? { status: 'conflict' as const, confidence: existing.confidence }
-      : evaluateConsolidation(args.scope, merged)
+      : evaluateConsolidation(args.scope, merged, { verifiedOnly: args.verifiedEvidenceOnly })
+  // DEM-008/A4: uma memória já ativa nunca é rebaixada para candidate.
+  const status = existing.status === 'active' ? 'active' : evaluated.status
+  const confidence =
+    existing.status === 'active' && evaluated.confidence !== 'high' ? existing.confidence : evaluated.confidence
 
   const { data, error } = await db
     .from('ai_memories')
     .update({
       status,
       confidence,
-      occurrence_count: existing.occurrenceCount + 1,
+      occurrence_count: existing.occurrenceCount + incoming.length,
       evidence: merged,
       updated_at: new Date().toISOString(),
     })
@@ -411,9 +448,12 @@ async function reinforceMemory(
 async function createFreshMemory(
   db: SupabaseClient,
   args: ConsolidateMemoryArgs,
-  evidence: MemoryEvidence,
+  evidence: MemoryEvidence[],
 ): Promise<ConsolidateResult> {
   const immediate = args.scope === 'conversation'
+  const { status, confidence } = immediate
+    ? { status: 'active' as const, confidence: 'medium' as const }
+    : evaluateConsolidation(args.scope, evidence, { verifiedOnly: args.verifiedEvidenceOnly })
   const memory = await saveMemory(db, {
     accountId: args.accountId,
     scope: args.scope,
@@ -427,20 +467,23 @@ async function createFreshMemory(
     agentId: args.agentId,
     sourceType: args.sourceType,
     sourceMessageId: args.sourceMessageId,
-    confidence: immediate ? 'medium' : 'low',
-    occurrenceCount: 1,
-    status: immediate ? 'active' : 'candidate',
-    evidence: [evidence],
+    confidence,
+    occurrenceCount: evidence.length,
+    status,
+    evidence,
     metadata: args.metadata,
   })
-  return { action: immediate ? 'created_active' : 'created_candidate', memory }
+  return {
+    action: immediate ? 'created_active' : status === 'active' ? 'created_active' : 'created_candidate',
+    memory,
+  }
 }
 
 async function createConflictCandidate(
   db: SupabaseClient,
   args: ConsolidateMemoryArgs,
   conflictingActive: MemoryRow,
-  evidence: MemoryEvidence,
+  evidence: MemoryEvidence[],
 ): Promise<ConsolidateResult> {
   const memory = await saveMemory(db, {
     accountId: args.accountId,
@@ -456,9 +499,9 @@ async function createConflictCandidate(
     sourceType: args.sourceType,
     sourceMessageId: args.sourceMessageId,
     confidence: 'low',
-    occurrenceCount: 1,
+    occurrenceCount: evidence.length,
     status: 'conflict',
-    evidence: [evidence],
+    evidence,
     metadata: { ...(args.metadata ?? {}), conflictsWithId: conflictingActive.id },
   })
   return { action: 'conflict_recorded', memory }

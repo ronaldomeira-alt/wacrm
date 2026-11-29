@@ -484,3 +484,80 @@ describe('evaluateConsolidation — GLOBAL rigor', () => {
     expect(evaluateConsolidation('global', twoConvos)).toEqual({ status: 'active', confidence: 'high' });
   });
 });
+
+// ============================================================
+// DEM-008 — evidência verificada em lista e sem rebaixar 'active'
+// ============================================================
+
+describe('DEM-008: consolidacao com evidencias verificadas', () => {
+  const now = new Date().toISOString();
+  function verified(conversationId: string) {
+    return {
+      kind: 'conversation' as const,
+      conversationId,
+      verified: true,
+      recordedAt: now,
+    };
+  }
+
+  it('A33: 3 evidencias verificadas numa unica chamada criam UMA memoria ativa', async () => {
+    const { db, rows } = fakeMemoriesDb();
+    const result = await consolidateMemory(
+      db,
+      areaArgs({
+        evidence: [verified('c1'), verified('c2'), verified('c3')],
+        verifiedEvidenceOnly: true,
+      }),
+    );
+    expect(result.action).toBe('created_active');
+    expect(result.memory?.status).toBe('active');
+    expect(rows).toHaveLength(1);
+    expect((rows[0].evidence as unknown[]).length).toBe(3);
+  });
+
+  it('sem verified, a mesma lista fica candidate quando so conta evidencia verificada', async () => {
+    const { db } = fakeMemoriesDb();
+    const result = await consolidateMemory(
+      db,
+      areaArgs({
+        evidence: [
+          { kind: 'conversation', conversationId: 'c1', recordedAt: now },
+          { kind: 'conversation', conversationId: 'c2', recordedAt: now },
+          { kind: 'conversation', conversationId: 'c3', recordedAt: now },
+        ],
+        verifiedEvidenceOnly: true,
+      }),
+    );
+    expect(result.action).toBe('created_candidate')
+    expect(result.memory?.status).toBe('candidate')
+  })
+
+  it('nunca rebaixa uma memoria ativa para candidate', async () => {
+    const { db, rows } = fakeMemoriesDb();
+    await consolidateMemory(
+      db,
+      areaArgs({ evidence: [verified('c1'), verified('c2'), verified('c3')], verifiedEvidenceOnly: true }),
+    )
+    expect(rows[0].status).toBe('active')
+    const reinforced = await consolidateMemory(
+      db,
+      areaArgs({
+        evidence: [{ kind: 'conversation', conversationId: 'c4', recordedAt: now }],
+        verifiedEvidenceOnly: true,
+      }),
+    )
+    expect(reinforced.action).toBe('reinforced')
+    expect(reinforced.memory?.status).toBe('active')
+    expect(rows[0].status).toBe('active')
+  })
+
+  it('evidencia humana/official conta como verificada por padrao', () => {
+    expect(
+      evaluateConsolidation('property', [
+        { kind: 'human', agentId: 'a1', recordedAt: now },
+        { kind: 'human', agentId: 'a2', recordedAt: now },
+        { kind: 'official', note: 'tabela', recordedAt: now },
+      ], { verifiedOnly: true }),
+    ).toEqual({ status: 'active', confidence: 'high' })
+  })
+})

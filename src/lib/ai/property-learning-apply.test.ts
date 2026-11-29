@@ -32,6 +32,7 @@ import {
   meetsAutoApplyThreshold,
   resolveOrCreateProperty,
   applyPropertySubjectiveLearning,
+  appendVerifiedKnowledge,
 } from './property-learning-apply';
 import { MIN_PROPERTY_LEARNING_CONVERSATIONS } from './property-identity';
 import type { AiConfig } from './types';
@@ -86,6 +87,31 @@ describe('resolveOrCreateProperty (Parte 2 + trava de identidade/evidência)', (
     h.resolvePropertyIdentity.mockReset();
     h.getPropertyLearningEvidenceCount.mockReset();
     h.clearPropertyLearningEvidence.mockReset().mockResolvedValue(undefined);
+  });
+
+  it('nunca cria imóvel a partir de id de anúncio (nome só numérico)', async () => {
+    const from = vi.fn();
+    const db = { from } as unknown as SupabaseClient;
+    const id = await resolveOrCreateProperty(db, 'acc-1', 'user-1', '120251055487410493');
+    expect(id).toBeNull();
+    expect(from).not.toHaveBeenCalled();
+    expect(h.resolvePropertyIdentity).not.toHaveBeenCalled();
+    expect(h.getPropertyLearningEvidenceCount).not.toHaveBeenCalled();
+  });
+
+  it('ainda cria normalmente quando o nome não é numérico', async () => {
+    h.resolvePropertyIdentity.mockResolvedValue({ kind: 'no_match' });
+    h.getPropertyLearningEvidenceCount.mockResolvedValue(MIN_PROPERTY_LEARNING_CONVERSATIONS);
+    const inserted = { id: 'prop-new' };
+    const db = {
+      from: () => ({
+        insert: () => ({
+          select: () => ({ single: () => Promise.resolve({ data: inserted, error: null }) }),
+        }),
+      }),
+    } as unknown as SupabaseClient;
+    const id = await resolveOrCreateProperty(db, 'acc-1', 'user-1', 'Residencial Aurora');
+    expect(id).toBe('prop-new');
   });
 
   it('uses the existing property id on a safe semantic match instead of creating a duplicate', async () => {
@@ -369,3 +395,16 @@ describe('applyPropertySubjectiveLearning (Partes 2 & 3)', () => {
     expect(h.replacePropertySubjectiveKnowledge).not.toHaveBeenCalled();
   });
 });
+
+describe('DEM-008: append literal da frase verificada', () => {
+  it('anexa a frase provada sem fusao de LLM e sem duplicar', () => {
+    const first = appendVerifiedKnowledge(null, 'A piscina é aquecida.');
+    expect(first).toBe('A piscina é aquecida.')
+    const second = appendVerifiedKnowledge(first, ['A piscina é aquecida.', 'Tem portaria 24h.'])
+    expect(second).toBe('A piscina é aquecida.\n\nTem portaria 24h.')
+  })
+
+  it('preserva o texto anterior', () => {
+    expect(appendVerifiedKnowledge('Texto antigo.', 'Fato novo.')).toBe('Texto antigo.\n\nFato novo.')
+  })
+})

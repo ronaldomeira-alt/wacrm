@@ -12,6 +12,13 @@ const mocks = vi.hoisted(() => ({
   findConversationEvidence: vi.fn(),
   recordPropertyLearningEvidence: vi.fn(),
   consolidateMemory: vi.fn(),
+  loadPropertyEvidenceCorpus: vi.fn(),
+  resolveGatePropertyIdentity: vi.fn(),
+  evaluatePropertyGate: vi.fn(),
+  persistLearningEvidence: vi.fn(),
+  recordLearningAudit: vi.fn(),
+  loadLegacyPropertyPendingBatch: vi.fn(),
+  markLegacyRevalidated: vi.fn(),
 }));
 
 vi.mock('./config', () => ({ loadAiConfig: mocks.loadAiConfig }));
@@ -32,11 +39,31 @@ vi.mock('./memory-consolidation', () => ({ consolidateMemory: mocks.consolidateM
 // Identity resolution/evidence itself is covered in property-identity.test.ts —
 // here we only need to control it so the orchestration tests below aren't
 // exercising real fuzzy matching or hitting untracked DB tables.
-vi.mock('./property-identity', () => ({
-  resolvePropertyIdentity: mocks.resolvePropertyIdentity,
-  findConversationEvidence: mocks.findConversationEvidence,
-  recordPropertyLearningEvidence: mocks.recordPropertyLearningEvidence,
-}));
+vi.mock('./property-identity', async () => {
+  const actual = await vi.importActual<typeof import('./property-identity')>('./property-identity');
+  return {
+    ...actual,
+    resolvePropertyIdentity: mocks.resolvePropertyIdentity,
+    findConversationEvidence: mocks.findConversationEvidence,
+    recordPropertyLearningEvidence: mocks.recordPropertyLearningEvidence,
+  };
+});
+// O gate determinístico tem suíte própria (learning-evidence.test.ts);
+// aqui só se controla a decisão para testar a orquestração (aplicação,
+// transição de status, auditoria, contadores).
+vi.mock('./learning-evidence', async () => {
+  const actual = await vi.importActual<typeof import('./learning-evidence')>('./learning-evidence');
+  return {
+    ...actual,
+    loadPropertyEvidenceCorpus: mocks.loadPropertyEvidenceCorpus,
+    resolveGatePropertyIdentity: mocks.resolveGatePropertyIdentity,
+    evaluatePropertyGate: mocks.evaluatePropertyGate,
+    persistLearningEvidence: mocks.persistLearningEvidence,
+    recordLearningAudit: mocks.recordLearningAudit,
+    loadLegacyPropertyPendingBatch: mocks.loadLegacyPropertyPendingBatch,
+    markLegacyRevalidated: mocks.markLegacyRevalidated,
+  };
+});
 
 import { generateLearningSuggestions } from './learning-generate';
 
@@ -101,79 +128,162 @@ interface DbOpts {
   knownDocTitles?: string[];
   pendingLearnings?: { id: string; title: string; payload: Record<string, unknown> }[];
   ownerUserId?: string | null;
+  properties?: { id: string; name: string }[];
 }
 
-function thenable<T>(data: T) {
-  return {
-    select() {
-      return this;
-    },
-    eq() {
-      return this;
-    },
-    in() {
-      return this;
-    },
-    gt() {
-      return this;
-    },
-    order() {
-      return this;
-    },
-    limit() {
-      return this;
-    },
-    maybeSingle() {
-      return Promise.resolve({ data, error: null });
-    },
-    then(resolve: (v: { data: T; error: null }) => void) {
-      resolve({ data, error: null });
-    },
-  };
-}
-
+/** Fake in-memory Supabase client: enough of the PostgREST builder
+ *  (select/eq/in/gt/order/limit/range/maybeSingle/single, insert com
+ *  select, update e delete) para exercitar a orquestração sem banco. */
 function fakeDb(opts: DbOpts) {
   const inserted: Record<string, unknown>[] = [];
   const updated: { table: string; patch: Record<string, unknown> }[] = [];
-  const messageRows = (opts.messages ?? []).map(withDefaults);
+  let idCounter = 0;
 
-  const from = (table: string) => {
-    if (table === 'ai_configs') {
-      return {
-        select: () => thenable({ learning_last_scanned_at: opts.learningLastScannedAt ?? null }),
-        update: (patch: Record<string, unknown>) => {
-          updated.push({ table, patch });
-          return { eq: () => Promise.resolve({ data: null, error: null }) };
-        },
-      };
-    }
-    if (table === 'messages') {
-      return { select: () => thenable(messageRows) };
-    }
-    if (table === 'profiles') {
-      return { select: () => thenable(opts.profiles ?? DEFAULT_PROFILES) };
-    }
-    if (table === 'ai_knowledge_documents') {
-      return { select: () => thenable((opts.knownDocTitles ?? []).map((title) => ({ title }))) };
-    }
-    if (table === 'accounts') {
-      return { select: () => thenable({ owner_user_id: opts.ownerUserId ?? 'owner-1' }) };
-    }
-    if (table === 'ai_suggestions') {
-      return {
-        select: () => thenable(opts.pendingLearnings ?? []),
-        insert: (row: Record<string, unknown>) => {
-          inserted.push(row);
-          return Promise.resolve({ data: null, error: null });
-        },
-        update: (patch: Record<string, unknown>) => {
-          updated.push({ table, patch });
-          return { eq: () => Promise.resolve({ data: null, error: null }) };
-        },
-      };
-    }
-    throw new Error(`unexpected table in test: ${table}`);
+  const tables: Record<string, Record<string, unknown>[]> = {
+    messages: (opts.messages ?? []).map(withDefaults) as unknown as Record<string, unknown>[],
+    profiles: (opts.profiles ?? DEFAULT_PROFILES).map((p) => ({ ...p, account_id: 'account-1' })) as unknown as Record<string, unknown>[],
+    ai_knowledge_documents: (opts.knownDocTitles ?? []).map((title) => ({ title, account_id: 'account-1' })) as Record<string, unknown>[],
+    ai_configs: [{ account_id: 'account-1', learning_last_scanned_at: opts.learningLastScannedAt ?? '2025-01-01T00:00:00Z' }],
+    accounts: [{ id: 'account-1', owner_user_id: opts.ownerUserId ?? 'owner-1' }],
+    properties: (opts.properties ?? []) as unknown as Record<string, unknown>[],
+    ai_suggestions: (opts.pendingLearnings ?? []).map((r) => ({
+      id: r.id,
+      account_id: 'account-1',
+      category: 'learning',
+      title: r.title,
+      payload: r.payload,
+      created_at: '2026-01-01T00:00:00Z',
+      last_learning_revalidated_at: null,
+      status: 'pending',
+    })) as Record<string, unknown>[],
+    learning_evidence: [] as Record<string, unknown>[],
+    learning_approval_audit: [] as Record<string, unknown>[],
   };
+
+  function rowsFor(table: string): Record<string, unknown>[] {
+    if (!tables[table]) tables[table] = [];
+    return tables[table];
+  }
+
+  function query(table: string, patch?: Record<string, unknown>) {
+    const filters: ((r: Record<string, unknown>) => boolean)[] = [];
+    let pendingInsert: Record<string, unknown> | null = null;
+    const fieldValue = (row: Record<string, unknown>, path: string): unknown =>
+      path.split('.').reduce<unknown>((acc, key) => {
+        if (acc && typeof acc === 'object') return (acc as Record<string, unknown>)[key];
+        return undefined;
+      }, row);
+    const matchedRows = () => {
+      const matched = rowsFor(table).filter((r) => filters.every((f) => f(r)));
+      if (patch) for (const row of matched) Object.assign(row, patch);
+      return matched;
+    };
+    const api: Record<string, unknown> = {
+      select() {
+        return api;
+      },
+      or() {
+        return api;
+      },
+      eq(field: string, value: unknown) {
+        filters.push((r) => fieldValue(r, field) === value);
+        return api;
+      },
+      in(field: string, values: unknown[]) {
+        filters.push((r) => values.includes(fieldValue(r, field)));
+        return api;
+      },
+      gt(field: string, value: unknown) {
+        filters.push((r) => String(fieldValue(r, field) ?? '') > String(value));
+        return api;
+      },
+      order() {
+        return api;
+      },
+      limit() {
+        return api;
+      },
+      range(from: number, to: number) {
+        filters.push(() => true);
+        ;(api as { __range?: [number, number] }).__range = [from, to];
+        return api;
+      },
+      maybeSingle() {
+        const range = (api as { __range?: [number, number] }).__range;
+        const rows = matchedRows();
+        const sliced = range ? rows.slice(range[0], range[1] + 1) : rows;
+        return Promise.resolve({ data: sliced[0] ?? null, error: null });
+      },
+      single() {
+        const rows = matchedRows();
+        return Promise.resolve({ data: rows[0] ?? null, error: rows[0] ? null : new Error('not found') });
+      },
+      then(resolve: (v: { data: unknown[]; error: null }) => void) {
+        if (pendingInsert) {
+          rowsFor(table).push(pendingInsert);
+          pendingInsert = null;
+          return resolve({ data: [], error: null });
+        }
+        const range = (api as { __range?: [number, number] }).__range;
+        let rows = matchedRows();
+        if (range) rows = rows.slice(range[0], range[1] + 1);
+        return resolve({ data: rows, error: null });
+      },
+    };
+    return api;
+  }
+
+  const from = (table: string) => ({
+    select: () => query(table),
+    insert: (row: Record<string, unknown> | Record<string, unknown>[]) => {
+      const list = Array.isArray(row) ? row : [row];
+      const created = list.map((r) => ({ id: (r.id as string) ?? `row-${++idCounter}`, ...r }));
+      for (const r of created) {
+        inserted.push(r);
+        rowsFor(table).push(r);
+      }
+      const builder = query(table);
+      ;(builder as { __inserted?: Record<string, unknown>[] }).__inserted = created;
+      // select().single() depois do insert
+      const originalSelect = builder.select as () => unknown;
+      builder.select = () => {
+        originalSelect();
+        const inner = query(table);
+        ;(inner as { select: () => unknown }).select = () => inner;
+        ;(inner as { single: () => Promise<{ data: unknown; error: null }> }).single = () =>
+          Promise.resolve({ data: created[0] ?? null, error: null });
+        ;(inner as { maybeSingle: () => Promise<{ data: unknown; error: null }> }).maybeSingle = () =>
+          Promise.resolve({ data: created[0] ?? null, error: null });
+        return inner;
+      };
+      return builder;
+    },
+    update: (patch: Record<string, unknown>) => {
+      updated.push({ table, patch });
+      return query(table, patch);
+    },
+    upsert: (row: Record<string, unknown>) => {
+      rowsFor(table).push({ id: `row-${++idCounter}`, ...row });
+      return Promise.resolve({ data: null, error: null });
+    },
+    delete: () => {
+      const filters: ((r: Record<string, unknown>) => boolean)[] = [];
+      const api = {
+        eq(field: string, value: unknown) {
+          filters.push((r) => r[field] === value);
+          return api;
+        },
+        then(resolve: (v: { error: null }) => void) {
+          const rows = rowsFor(table);
+          const keep = rows.filter((r) => !filters.every((f) => f(r)));
+          rows.length = 0;
+          rows.push(...keep);
+          resolve({ error: null });
+        },
+      };
+      return api;
+    },
+  });
 
   return { db: { from } as unknown as SupabaseClient, inserted, updated };
 }
@@ -196,6 +306,28 @@ beforeEach(() => {
     action: 'created_candidate',
     memory: { id: 'mem-1', status: 'candidate' },
   });
+  mocks.loadPropertyEvidenceCorpus.mockReset().mockResolvedValue({
+    byProperty: new Map(),
+    profiles: DEFAULT_PROFILES,
+    hasProfiles: true,
+  });
+  mocks.resolveGatePropertyIdentity.mockReset().mockResolvedValue({
+    kind: 'resolved',
+    propertyId: 'prop-gate',
+  });
+  mocks.evaluatePropertyGate.mockReset().mockReturnValue({
+    decision: 'kept_pending',
+    reason: 'insufficient_evidence:0',
+    propertyId: 'prop-gate',
+    distinctConversations: 0,
+    evidenceCount: 0,
+    evidence: [],
+    verifiedSentences: [],
+  });
+  mocks.persistLearningEvidence.mockReset().mockResolvedValue(undefined);
+  mocks.recordLearningAudit.mockReset().mockResolvedValue(undefined);
+  mocks.loadLegacyPropertyPendingBatch.mockReset().mockResolvedValue([]);
+  mocks.markLegacyRevalidated.mockReset().mockResolvedValue(undefined);
 });
 
 const BASE_MESSAGES: FixtureMessage[] = [
@@ -218,14 +350,14 @@ describe('generateLearningSuggestions', () => {
   it('does nothing when AI is not configured/active', async () => {
     mocks.loadAiConfig.mockResolvedValue(null);
     const { db } = fakeDb({});
-    expect(await generateLearningSuggestions(db, 'account-1')).toEqual({ created: 0, touched: 0 });
+    expect(await generateLearningSuggestions(db, 'account-1')).toMatchObject({ created: 0, touched: 0 });
     expect(mocks.generateOpenAi).not.toHaveBeenCalled();
   });
 
   it('does nothing when there are no new messages, and advances the cursor to "now" (nothing to skip)', async () => {
     const { db, updated } = fakeDb({ messages: [] });
     const result = await generateLearningSuggestions(db, 'account-1');
-    expect(result).toEqual({ created: 0, touched: 0 });
+    expect(result).toMatchObject({ created: 0, touched: 0 });
     expect(updated.some((u) => u.table === 'ai_configs')).toBe(true);
     expect(mocks.generateOpenAi).not.toHaveBeenCalled();
   });
@@ -271,7 +403,7 @@ describe('generateLearningSuggestions', () => {
     );
 
     const result = await generateLearningSuggestions(db, 'account-1');
-    expect(result).toEqual({ created: 1, touched: 0 });
+    expect(result).toMatchObject({ created: 1, touched: 0 });
     expect(inserted).toHaveLength(1);
     expect(inserted[0]).toMatchObject({
       category: 'learning',
@@ -318,15 +450,28 @@ describe('generateLearningSuggestions', () => {
     );
 
     const result = await generateLearningSuggestions(db, 'account-1');
-    expect(result).toEqual({ created: 0, touched: 1 });
+    expect(result).toMatchObject({ created: 0, touched: 1 });
     expect(inserted).toHaveLength(0);
     const suggUpdate = updated.find((u) => u.table === 'ai_suggestions');
     expect((suggUpdate?.patch.payload as Record<string, unknown>).occurrence_count).toBe(3);
   });
 
-  it('auto-applies a high-confidence, non-isolated, recurring property_subjective learning (Parte 4)', async () => {
+  it('auto-applies a property_subjective learning only when the deterministic gate proves 3 linked conversations', async () => {
     mocks.applyPropertySubjectiveLearning.mockResolvedValue({ propertyId: 'prop-x', previousKnowledge: null });
-    const { db, inserted } = fakeDb({ messages: BASE_MESSAGES });
+    mocks.evaluatePropertyGate.mockReturnValue({
+      decision: 'auto_approved',
+      reason: 'verified_in_3_conversations',
+      propertyId: 'prop-x',
+      distinctConversations: 3,
+      evidenceCount: 3,
+      evidence: [
+        { messageId: 'm1', conversationId: 'c1', agentId: RONALDO_ID, support: 'supports' },
+        { messageId: 'm2', conversationId: 'c2', agentId: RONALDO_ID, support: 'supports' },
+        { messageId: 'm3', conversationId: 'c3', agentId: RONALDO_ID, support: 'supports' },
+      ],
+      verifiedSentences: ['A piscina é aquecida.'],
+    });
+    const { db, inserted, updated } = fakeDb({ messages: BASE_MESSAGES });
     mocks.generateOpenAi.mockResolvedValue(
       scanResponse([
         {
@@ -343,30 +488,40 @@ describe('generateLearningSuggestions', () => {
     );
 
     const result = await generateLearningSuggestions(db, 'account-1');
-    expect(result).toEqual({ created: 1, touched: 0 });
+    expect(result).toMatchObject({ created: 1, touched: 0, autoApproved: 1 });
     expect(mocks.applyPropertySubjectiveLearning).toHaveBeenCalledTimes(1);
     expect(mocks.applyPropertySubjectiveLearning).toHaveBeenCalledWith(
       db,
       'account-1',
       CONFIG,
       'owner-1',
-      { propertyName: 'Residencial Aurora', info: 'Sempre pergunta sobre vaga de garagem dupla no Residencial Aurora.' },
+      {
+        propertyId: 'prop-x',
+        info: 'Sempre pergunta sobre vaga de garagem dupla no Residencial Aurora.',
+        verifiedSentences: ['A piscina é aquecida.'],
+      },
     );
-    expect(inserted[0].status).toBe('approved');
-    const payload = inserted[0].payload as Record<string, unknown>;
+    // A pendência nasce pending e é promovida de forma condicional.
+    expect(inserted[0].id).toBeTruthy();
+    const approveUpdate = updated.find((u) => u.table === 'ai_suggestions' && u.patch.status === 'approved');
+    const payload = approveUpdate?.patch.payload as Record<string, unknown>;
     expect(payload.auto_applied).toBe(true);
     expect(payload.applied_target).toBe('property_subjective');
     expect(payload.applied_property_id).toBe('prop-x');
+    expect(mocks.recordLearningAudit).toHaveBeenCalledWith(
+      db,
+      expect.objectContaining({ decision: 'auto_approved', mode: 'on', distinctConversations: 3 }),
+    );
   });
 
-  it('keeps a property_subjective learning pending when occurrence_count is below the auto-apply threshold', async () => {
+  it('keeps a property_subjective learning pending when the gate has no verified evidence, regardless of occurrence_count', async () => {
     const { db, inserted } = fakeDb({ messages: BASE_MESSAGES });
     mocks.generateOpenAi.mockResolvedValue(
       scanResponse([
         {
           type: 'property_subjective',
           info: 'Cliente perguntou sobre o Residencial Aurora.',
-          occurrence_count: 2,
+          occurrence_count: 9,
           confidence: 'high',
           is_isolated: false,
           property_name: 'Residencial Aurora',
@@ -375,13 +530,22 @@ describe('generateLearningSuggestions', () => {
     );
 
     const result = await generateLearningSuggestions(db, 'account-1');
-    expect(result).toEqual({ created: 1, touched: 0 });
+    expect(result).toMatchObject({ created: 1, touched: 0, keptPending: 1 });
     expect(inserted[0].status).toBe('pending');
     expect(mocks.applyPropertySubjectiveLearning).not.toHaveBeenCalled();
   });
 
-  it('auto-applies once an existing pending property_subjective suggestion crosses the threshold across scans', async () => {
+  it('auto-applies an existing pending property_subjective suggestion once the gate proves it (id-keyed, no duplicate)', async () => {
     mocks.applyPropertySubjectiveLearning.mockResolvedValue({ propertyId: 'prop-y', previousKnowledge: 'Texto antigo.' });
+    mocks.evaluatePropertyGate.mockReturnValue({
+      decision: 'auto_approved',
+      reason: 'verified_in_3_conversations',
+      propertyId: 'prop-y',
+      distinctConversations: 3,
+      evidenceCount: 3,
+      evidence: [],
+      verifiedSentences: ['A piscina é aquecida.'],
+    });
     const { db, updated } = fakeDb({
       messages: BASE_MESSAGES,
       pendingLearnings: [
@@ -390,6 +554,7 @@ describe('generateLearningSuggestions', () => {
           title: 'Cliente perguntou sobre o Residencial Aurora.',
           payload: {
             type: 'property_subjective',
+            scope: 'property',
             info: 'Cliente perguntou sobre o Residencial Aurora.',
             occurrence_count: 2,
             confidence: 'high',
@@ -412,10 +577,9 @@ describe('generateLearningSuggestions', () => {
     );
 
     const result = await generateLearningSuggestions(db, 'account-1');
-    expect(result).toEqual({ created: 0, touched: 1 });
-    const suggUpdate = updated.find((u) => u.table === 'ai_suggestions');
-    expect(suggUpdate?.patch.status).toBe('approved');
-    const payload = suggUpdate?.patch.payload as Record<string, unknown>;
+    expect(result).toMatchObject({ created: 0, touched: 1, autoApproved: 1 });
+    const approveUpdate = updated.find((u) => u.table === 'ai_suggestions' && u.patch.status === 'approved');
+    const payload = approveUpdate?.patch.payload as Record<string, unknown>;
     expect(payload.occurrence_count).toBe(3);
     expect(payload.auto_applied).toBe(true);
     expect(payload.applied_property_id).toBe('prop-y');
@@ -442,7 +606,7 @@ describe('generateLearningSuggestions', () => {
     );
 
     await generateLearningSuggestions(db, 'account-1');
-    expect(mocks.resolvePropertyIdentity).toHaveBeenCalledWith(db, 'account-1', 'Residencial Aurora');
+    expect(mocks.resolvePropertyIdentity).toHaveBeenCalledWith(db, 'account-1', 'Residencial Aurora', { strict: true });
     expect(mocks.recordPropertyLearningEvidence).toHaveBeenCalledWith(
       db,
       'account-1',
@@ -450,6 +614,26 @@ describe('generateLearningSuggestions', () => {
       new Set(['conv-a']),
       new Set(['conv-a']),
     );
+  });
+
+  it('não grava ledger de criação quando o property_name é id de anúncio', async () => {
+    mocks.resolvePropertyIdentity.mockResolvedValue({ kind: 'no_match' });
+    const { db } = fakeDb({ messages: BASE_MESSAGES });
+    mocks.generateOpenAi.mockResolvedValue(
+      scanResponse([
+        {
+          type: 'property_subjective',
+          info: 'Cliente perguntou sobre o imóvel.',
+          occurrence_count: 1,
+          confidence: 'medium',
+          is_isolated: false,
+          property_name: '120251055487410493',
+        },
+      ]),
+    );
+    await generateLearningSuggestions(db, 'account-1');
+    expect(mocks.findConversationEvidence).not.toHaveBeenCalled();
+    expect(mocks.recordPropertyLearningEvidence).not.toHaveBeenCalled();
   });
 
   it('never records evidence for an AMBIGUOUS property_subjective candidate — only genuine no_match accrues evidence (Problema 1 fix)', async () => {
@@ -515,7 +699,7 @@ describe('generateLearningSuggestions', () => {
     );
 
     const result = await generateLearningSuggestions(db, 'account-1');
-    expect(result).toEqual({ created: 1, touched: 0 });
+    expect(result).toMatchObject({ created: 1, touched: 0 });
     expect(inserted[0].status).toBe('pending');
     expect(mocks.applyPropertySubjectiveLearning).not.toHaveBeenCalled();
     expect(mocks.consolidateMemory).not.toHaveBeenCalled();
@@ -535,7 +719,7 @@ describe('generateLearningSuggestions', () => {
       );
 
       const result = await generateLearningSuggestions(db, 'account-1');
-      expect(result).toEqual({ created: 1, touched: 0 });
+      expect(result).toMatchObject({ created: 1, touched: 0 });
       expect(mocks.consolidateMemory).toHaveBeenCalledTimes(1);
       expect(mocks.consolidateMemory).toHaveBeenCalledWith(
         db,
@@ -553,13 +737,25 @@ describe('generateLearningSuggestions', () => {
       expect(payload.applied_memory_id).toBe('mem-1');
     });
 
-    it('auto-consolidates a PROPERTY fact once its property_id resolves safely', async () => {
-      mocks.resolvePropertyIdentity.mockResolvedValue({ kind: 'safe_match', propertyId: 'prop-live-park', score: 0.99 });
-      mocks.consolidateMemory.mockResolvedValue({
-        action: 'created_candidate',
-        memory: { id: 'mem-2', status: 'candidate' },
+    it('auto-consolidates a PROPERTY fact only when the deterministic gate approves it', async () => {
+      mocks.evaluatePropertyGate.mockReturnValue({
+        decision: 'auto_approved',
+        reason: 'verified_in_3_conversations',
+        propertyId: 'prop-live-park',
+        distinctConversations: 3,
+        evidenceCount: 3,
+        evidence: [
+          { messageId: 'm1', conversationId: 'c1', agentId: RONALDO_ID, support: 'supports' },
+          { messageId: 'm2', conversationId: 'c2', agentId: RONALDO_ID, support: 'supports' },
+          { messageId: 'm3', conversationId: 'c3', agentId: RONALDO_ID, support: 'supports' },
+        ],
+        verifiedSentences: [],
       });
-      const { db, inserted } = fakeDb({ messages: BASE_MESSAGES });
+      mocks.consolidateMemory.mockResolvedValue({
+        action: 'created_active',
+        memory: { id: 'mem-2', status: 'active' },
+      });
+      const { db, updated } = fakeDb({ messages: BASE_MESSAGES });
       mocks.generateOpenAi.mockResolvedValue(
         scanResponse([
           {
@@ -575,15 +771,28 @@ describe('generateLearningSuggestions', () => {
       await generateLearningSuggestions(db, 'account-1');
       expect(mocks.consolidateMemory).toHaveBeenCalledWith(
         db,
-        expect.objectContaining({ scope: 'property', propertyId: 'prop-live-park' }),
+        expect.objectContaining({
+          scope: 'property',
+          propertyId: 'prop-live-park',
+          verifiedEvidenceOnly: true,
+          evidence: expect.arrayContaining([
+            expect.objectContaining({ kind: 'conversation', conversationId: 'c1', verified: true }),
+          ]),
+        }),
       );
-      expect(inserted[0].status).toBe('approved');
+      const approveUpdate = updated.find((u) => u.table === 'ai_suggestions' && u.patch.status === 'approved');
+      expect((approveUpdate?.patch.payload as Record<string, unknown>).applied_target).toBe('memory:property');
     });
 
     it('does NOT auto-consolidate a PROPERTY fact when the property name is ambiguous — stays pending for a human to resolve', async () => {
-      mocks.resolvePropertyIdentity.mockResolvedValue({
-        kind: 'ambiguous',
-        candidates: [{ propertyId: 'a', score: 0.7 }, { propertyId: 'b', score: 0.68 }],
+      mocks.evaluatePropertyGate.mockReturnValue({
+        decision: 'kept_pending',
+        reason: 'identity_ambiguous',
+        propertyId: null,
+        distinctConversations: 0,
+        evidenceCount: 0,
+        evidence: [],
+        verifiedSentences: [],
       });
       const { db, inserted } = fakeDb({ messages: BASE_MESSAGES });
       mocks.generateOpenAi.mockResolvedValue(
@@ -595,6 +804,10 @@ describe('generateLearningSuggestions', () => {
       await generateLearningSuggestions(db, 'account-1');
       expect(mocks.consolidateMemory).not.toHaveBeenCalled();
       expect(inserted[0].status).toBe('pending');
+      expect((inserted[0].payload as Record<string, unknown>).learning_evidence).toMatchObject({
+        status: 'blocked',
+        reason: 'identity_ambiguous',
+      });
     });
 
     it('does NOT auto-consolidate an AD fact when the ad_id was fabricated (not actually seen in this batch)', async () => {
@@ -667,6 +880,97 @@ describe('generateLearningSuggestions', () => {
       );
       expect(inserted[0].status).toBe('approved');
     });
+  });
+
+  it('não suprime fato de empreendimento só porque o mesmo texto existe na KB global', async () => {
+    const { db, inserted } = fakeDb({
+      messages: BASE_MESSAGES,
+      knownDocTitles: ['Tem piscina na cobertura.'],
+    });
+    mocks.generateOpenAi.mockResolvedValue(
+      scanResponse([
+        {
+          type: 'property_fact',
+          info: 'Tem piscina na cobertura.',
+          confidence: 'high',
+          is_isolated: false,
+          property_name: 'Live Park',
+        },
+      ]),
+    );
+    await generateLearningSuggestions(db, 'account-1');
+    expect(inserted).toHaveLength(1);
+    expect((inserted[0].payload as Record<string, unknown>).scope).toBe('property');
+  });
+
+  it('encontra a pendência de imóvel além das 100 primeiras (página dedicada paginada)', async () => {
+    const rows = Array.from({ length: 620 }, (_, i) => ({
+      id: `s${i}`,
+      title: `Fato ${i}`,
+      payload: {
+        type: 'property_fact',
+        scope: 'property',
+        info: `Fato ${i}`,
+        property_name: 'Live Park',
+        occurrence_count: 1,
+      },
+    }));
+    // alvo na segunda página (>500)
+    rows[600] = {
+      id: 's600',
+      title: 'Tem piscina na cobertura.',
+      payload: {
+        type: 'property_fact',
+        scope: 'property',
+        info: 'Tem piscina na cobertura.',
+        property_name: 'Live Park',
+        occurrence_count: 1,
+      },
+    };
+    const { db, inserted } = fakeDb({ messages: BASE_MESSAGES, pendingLearnings: rows });
+    mocks.generateOpenAi.mockResolvedValue(
+      scanResponse([
+        {
+          type: 'property_fact',
+          info: 'Tem piscina na cobertura.',
+          confidence: 'high',
+          is_isolated: false,
+          property_name: 'Live Park',
+        },
+      ]),
+    );
+    const result = await generateLearningSuggestions(db, 'account-1');
+    expect(result).toMatchObject({ created: 0, touched: 1 });
+    expect(inserted).toHaveLength(0);
+  });
+
+  it('roda a revalidação legada dentro do gerador mesmo sem mensagem nova', async () => {
+    mocks.loadLegacyPropertyPendingBatch.mockResolvedValue([
+      {
+        id: 'legacy-1',
+        title: 'Fato legado',
+        payload: {
+          type: 'property_fact',
+          scope: 'property',
+          info: 'Tem piscina aquecida.',
+          property_name: 'Live Park',
+          occurrence_count: 6,
+        },
+        created_at: '2026-01-01T00:00:00Z',
+        last_learning_revalidated_at: null,
+        property_name: 'Live Park',
+      },
+    ]);
+    const { db } = fakeDb({ messages: [] });
+    const result = await generateLearningSuggestions(db, 'account-1');
+    expect(mocks.loadLegacyPropertyPendingBatch).toHaveBeenCalledWith(db, 'account-1', 25);
+    expect(mocks.markLegacyRevalidated).toHaveBeenCalledWith(db, 'account-1', 'legacy-1');
+    expect(mocks.recordLearningAudit).toHaveBeenCalledWith(
+      db,
+      expect.objectContaining({ suggestionId: 'legacy-1', decision: 'kept_pending' }),
+    );
+    expect(result.revalidated).toBe(1);
+    expect(result.created).toBe(0);
   });
 
   it('does not re-suggest something already in the knowledge base', async () => {
@@ -771,8 +1075,17 @@ describe('generateLearningSuggestions', () => {
       expect(payload.property_id).toBeNull();
     });
 
-    it('resolves a PROPERTY type (property_fact) to a real property_id via resolvePropertyIdentity, when it safely matches', async () => {
-      mocks.resolvePropertyIdentity.mockResolvedValue({ kind: 'safe_match', propertyId: 'prop-live-park', score: 0.99 });
+    it('resolves a PROPERTY type (property_fact) to the gate-resolved property_id and records it', async () => {
+      mocks.resolveGatePropertyIdentity.mockResolvedValue({ kind: 'resolved', propertyId: 'prop-live-park' });
+      mocks.evaluatePropertyGate.mockReturnValue({
+        decision: 'kept_pending',
+        reason: 'insufficient_evidence:0',
+        propertyId: 'prop-live-park',
+        distinctConversations: 0,
+        evidenceCount: 0,
+        evidence: [],
+        verifiedSentences: [],
+      });
       const { db, inserted } = fakeDb({ messages: BASE_MESSAGES });
       mocks.generateOpenAi.mockResolvedValue(
         scanResponse([
@@ -792,9 +1105,18 @@ describe('generateLearningSuggestions', () => {
     });
 
     it('leaves property_id null for a PROPERTY type when identity resolution is ambiguous — never guesses', async () => {
-      mocks.resolvePropertyIdentity.mockResolvedValue({
+      mocks.resolveGatePropertyIdentity.mockResolvedValue({
         kind: 'ambiguous',
-        candidates: [{ propertyId: 'a', score: 0.7 }, { propertyId: 'b', score: 0.68 }],
+        candidates: ['a', 'b'],
+      });
+      mocks.evaluatePropertyGate.mockReturnValue({
+        decision: 'kept_pending',
+        reason: 'identity_ambiguous',
+        propertyId: null,
+        distinctConversations: 0,
+        evidenceCount: 0,
+        evidence: [],
+        verifiedSentences: [],
       });
       const { db, inserted } = fakeDb({ messages: BASE_MESSAGES });
       mocks.generateOpenAi.mockResolvedValue(
@@ -938,7 +1260,7 @@ describe('generateLearningSuggestions', () => {
       const { db, updated } = fakeDb({ messages: BASE_MESSAGES });
       mocks.generateOpenAi.mockResolvedValue({ text: 'not valid json at all', usage: null });
       const result = await generateLearningSuggestions(db, 'account-1');
-      expect(result).toEqual({ created: 0, touched: 0 });
+      expect(result).toMatchObject({ created: 0, touched: 0 });
       const cursorUpdate = updated.find((u) => u.table === 'ai_configs');
       expect(cursorUpdate?.patch.learning_last_scanned_at).toBe('2026-01-01T10:01:00Z');
     });
@@ -947,7 +1269,7 @@ describe('generateLearningSuggestions', () => {
       const { db, updated } = fakeDb({ messages: BASE_MESSAGES });
       mocks.generateOpenAi.mockRejectedValue(new Error('network timeout'));
       const result = await generateLearningSuggestions(db, 'account-1');
-      expect(result).toEqual({ created: 0, touched: 0 });
+      expect(result).toMatchObject({ created: 0, touched: 0 });
       expect(updated.some((u) => u.table === 'ai_configs')).toBe(false);
     });
   });
