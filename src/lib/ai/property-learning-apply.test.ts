@@ -32,6 +32,7 @@ import {
   meetsAutoApplyThreshold,
   resolveOrCreateProperty,
   applyPropertySubjectiveLearning,
+  appendVerifiedKnowledge,
 } from './property-learning-apply';
 import { MIN_PROPERTY_LEARNING_CONVERSATIONS } from './property-identity';
 import type { AiConfig } from './types';
@@ -369,3 +370,16 @@ describe('applyPropertySubjectiveLearning (Partes 2 & 3)', () => {
     expect(h.replacePropertySubjectiveKnowledge).not.toHaveBeenCalled();
   });
 });
+
+describe('DEM-008: append literal da frase verificada', () => {
+  it('anexa a frase provada sem fusao de LLM e sem duplicar', () => {
+    const first = appendVerifiedKnowledge(null, 'A piscina é aquecida.');
+    expect(first).toBe('A piscina é aquecida.')
+    const second = appendVerifiedKnowledge(first, ['A piscina é aquecida.', 'Tem portaria 24h.'])
+    expect(second).toBe('A piscina é aquecida.\n\nTem portaria 24h.')
+  })
+
+  it('preserva o texto anterior', () => {
+    expect(appendVerifiedKnowledge('Texto antigo.', 'Fato novo.')).toBe('Texto antigo.\n\nFato novo.')
+  })
+})

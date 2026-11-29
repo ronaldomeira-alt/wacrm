@@ -285,3 +285,46 @@ describe('conversation-evidence ledger — Parte 4/5: 7 conversas distintas + co
     expect(await getPropertyLearningEvidenceCount(db, 'acc-1', 'Residencial Reserva')).toBe(0);
   });
 });
+
+// ============================================================
+// DEM-008 — modo estrito (gate de empreendimento)
+// ============================================================
+
+describe('resolvePropertyIdentity — modo estrito', () => {
+  function dbWith(properties: { id: string; name: string }[]) {
+    return {
+      from: () => ({
+        select: () => ({
+          eq: () => Promise.resolve({ data: properties, error: null }),
+        }),
+      }),
+    } as unknown as SupabaseClient;
+  }
+
+  it('duplicidade de nome dentro da conta vira ambiguous (nunca "o primeiro vence")', async () => {
+    const db = dbWith([
+      { id: 'p1', name: 'Live Park' },
+      { id: 'p2', name: 'Live Park' },
+    ]);
+    const result = await resolvePropertyIdentity(db, 'acc-1', 'Live Park', { strict: true });
+    expect(result.kind).toBe('ambiguous');
+  });
+
+  it('id de anuncio/nome puramente numerico nunca e identidade', async () => {
+    const db = dbWith([{ id: 'p1', name: '120251055487410493' }]);
+    const result = await resolvePropertyIdentity(db, 'acc-1', '120251055487410493', { strict: true });
+    expect(result.kind).toBe('no_match');
+  });
+
+  it('match apenas aproximado nao e identidade segura no modo estrito', async () => {
+    const db = dbWith([{ id: 'p1', name: 'Live Park' }]);
+    const result = await resolvePropertyIdentity(db, 'acc-1', 'Liv Park', { strict: true });
+    expect(result.kind).toBe('ambiguous');
+  });
+
+  it('o modo padrao (aprovacao manual/criacao) nao regride', async () => {
+    const db = dbWith([{ id: 'p1', name: 'Live Park' }]);
+    const result = await resolvePropertyIdentity(db, 'acc-1', 'Liv Park');
+    expect(result.kind).toBe('safe_match');
+  });
+});
