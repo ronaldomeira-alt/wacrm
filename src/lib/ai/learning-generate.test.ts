@@ -616,6 +616,26 @@ describe('generateLearningSuggestions', () => {
     );
   });
 
+  it('não grava ledger de criação quando o property_name é id de anúncio', async () => {
+    mocks.resolvePropertyIdentity.mockResolvedValue({ kind: 'no_match' });
+    const { db } = fakeDb({ messages: BASE_MESSAGES });
+    mocks.generateOpenAi.mockResolvedValue(
+      scanResponse([
+        {
+          type: 'property_subjective',
+          info: 'Cliente perguntou sobre o imóvel.',
+          occurrence_count: 1,
+          confidence: 'medium',
+          is_isolated: false,
+          property_name: '120251055487410493',
+        },
+      ]),
+    );
+    await generateLearningSuggestions(db, 'account-1');
+    expect(mocks.findConversationEvidence).not.toHaveBeenCalled();
+    expect(mocks.recordPropertyLearningEvidence).not.toHaveBeenCalled();
+  });
+
   it('never records evidence for an AMBIGUOUS property_subjective candidate — only genuine no_match accrues evidence (Problema 1 fix)', async () => {
     mocks.resolvePropertyIdentity.mockResolvedValue({
       kind: 'ambiguous',

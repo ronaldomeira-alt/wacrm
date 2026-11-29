@@ -89,6 +89,31 @@ describe('resolveOrCreateProperty (Parte 2 + trava de identidade/evidência)', (
     h.clearPropertyLearningEvidence.mockReset().mockResolvedValue(undefined);
   });
 
+  it('nunca cria imóvel a partir de id de anúncio (nome só numérico)', async () => {
+    const from = vi.fn();
+    const db = { from } as unknown as SupabaseClient;
+    const id = await resolveOrCreateProperty(db, 'acc-1', 'user-1', '120251055487410493');
+    expect(id).toBeNull();
+    expect(from).not.toHaveBeenCalled();
+    expect(h.resolvePropertyIdentity).not.toHaveBeenCalled();
+    expect(h.getPropertyLearningEvidenceCount).not.toHaveBeenCalled();
+  });
+
+  it('ainda cria normalmente quando o nome não é numérico', async () => {
+    h.resolvePropertyIdentity.mockResolvedValue({ kind: 'no_match' });
+    h.getPropertyLearningEvidenceCount.mockResolvedValue(MIN_PROPERTY_LEARNING_CONVERSATIONS);
+    const inserted = { id: 'prop-new' };
+    const db = {
+      from: () => ({
+        insert: () => ({
+          select: () => ({ single: () => Promise.resolve({ data: inserted, error: null }) }),
+        }),
+      }),
+    } as unknown as SupabaseClient;
+    const id = await resolveOrCreateProperty(db, 'acc-1', 'user-1', 'Residencial Aurora');
+    expect(id).toBe('prop-new');
+  });
+
   it('uses the existing property id on a safe semantic match instead of creating a duplicate', async () => {
     h.resolvePropertyIdentity.mockResolvedValue({ kind: 'safe_match', propertyId: 'prop-existing', score: 0.9 });
     const db = { from: vi.fn() } as unknown as SupabaseClient;

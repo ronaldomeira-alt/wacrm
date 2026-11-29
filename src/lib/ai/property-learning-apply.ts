@@ -7,6 +7,7 @@ import {
   compactForMatch,
   getPropertyLearningEvidenceCount,
   meetsPropertyCreationEvidence,
+  normalizeForMatch,
   resolvePropertyIdentity,
 } from './property-identity'
 import type { AiConfig } from './types'
@@ -84,6 +85,10 @@ export async function resolveOrCreateProperty(
 ): Promise<string | null> {
   const trimmed = propertyName.trim()
   if (!trimmed) return null
+  // DEM-008: id de anúncio/nome puramente numérico nunca vira imóvel —
+  // mesmo com evidência de recorrência acumulada no ledger.
+  const normalizedForGuard = normalizeForMatch(trimmed)
+  if (!normalizedForGuard || /^[0-9 ]+$/.test(normalizedForGuard)) return null
 
   const resolution = await resolvePropertyIdentity(db, accountId, trimmed)
   if (resolution.kind === 'safe_match') return resolution.propertyId

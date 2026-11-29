@@ -17,6 +17,7 @@ import {
 } from './property-learning-apply'
 import {
   findConversationEvidence,
+  normalizeForMatch,
   recordPropertyLearningEvidence,
   resolvePropertyIdentity,
 } from './property-identity'
@@ -803,6 +804,11 @@ export async function generateLearningSuggestions(
 
   async function maybeRecordPropertyEvidence(c: LearningCandidate): Promise<void> {
     if (inferScopeFromKnowledgeType(c.type) !== 'property' || !c.property_name) return
+    // DEM-008: id de anúncio (só dígitos/espaços) nunca alimenta o ledger de
+    // criação de imóvel — senão 7 conversas poderiam criar um "imóvel" com
+    // nome numérico.
+    const normalizedName = normalizeForMatch(c.property_name)
+    if (!normalizedName || /^[0-9 ]+$/.test(normalizedName)) return
     try {
       const resolution = await resolvePropertyIdentity(db, accountId, c.property_name, { strict: true })
       if (resolution.kind !== 'no_match') return
