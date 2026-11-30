@@ -190,6 +190,27 @@ describe('WACRM MCP Tools Unit Tests', () => {
             maybeSingle: vi.fn().mockResolvedValue({ data: { id: 'conv-3' } }),
           };
         }
+        if (table === 'contact_notes') {
+          return {
+            select: vi.fn().mockReturnThis(),
+            eq: vi.fn().mockReturnThis(),
+            order: vi.fn().mockReturnThis(),
+            limit: vi.fn().mockResolvedValue({
+              data: [
+                {
+                  id: 'nota-2',
+                  note_text: 'Cliente prefere contato à tarde.',
+                  created_at: '2026-11-04T10:00:00Z',
+                },
+                {
+                  id: 'nota-1',
+                  note_text: 'Lead veio da campanha de flats.',
+                  created_at: '2026-11-04T08:00:00Z',
+                },
+              ],
+            }),
+          };
+        }
         if (table === 'messages') {
           return {
             select: vi.fn().mockReturnThis(),
@@ -202,7 +223,6 @@ describe('WACRM MCP Tools Unit Tests', () => {
                   sender_type: 'agent',
                   content_type: 'text',
                   content_text: 'Bom dia! Sou a Thatianna.',
-                  private: false,
                   created_at: '2026-11-04T09:02:00Z',
                 },
                 {
@@ -210,7 +230,6 @@ describe('WACRM MCP Tools Unit Tests', () => {
                   sender_type: 'bot',
                   content_type: 'text',
                   content_text: 'Olá! Sou a Clara.',
-                  private: false,
                   created_at: '2026-11-04T09:01:00Z',
                 },
                 {
@@ -218,7 +237,6 @@ describe('WACRM MCP Tools Unit Tests', () => {
                   sender_type: 'customer',
                   content_type: 'text',
                   content_text: 'Olá, gostaria de saber sobre flats.',
-                  private: false,
                   created_at: '2026-11-04T09:00:00Z',
                 },
               ],
@@ -237,6 +255,211 @@ describe('WACRM MCP Tools Unit Tests', () => {
     expect(msgs[0].origem).toBe('cliente');
     expect(msgs[1].origem).toBe('clara');
     expect(msgs[2].origem).toBe('atendente_humano');
+    expect(msgs.every((m: any) => m.is_nota_interna === false)).toBe(true);
+
+    const notas = res.structuredContent?.notas_internas as any[];
+    expect(notas.map((n) => n.id)).toEqual(['nota-1', 'nota-2']);
+    expect(res.structuredContent?.total_notas_internas).toBe(2);
+    expect(res.structuredContent?.notas_internas_ok).toBe(true);
+  });
+
+  it('3b. obter_contexto_recente: nunca seleciona messages.private (regressão 42703)', async () => {
+    const selects: Record<string, string> = {};
+    const mockDb = {
+      from: vi.fn((table: string) => {
+        if (table === 'conversations') {
+          return {
+            select: vi.fn().mockReturnThis(),
+            eq: vi.fn().mockReturnThis(),
+            order: vi.fn().mockReturnThis(),
+            limit: vi.fn().mockReturnThis(),
+            maybeSingle: vi.fn().mockResolvedValue({ data: { id: 'conv-reg' } }),
+          };
+        }
+        if (table === 'contact_notes') {
+          return {
+            select: vi.fn().mockReturnThis(),
+            eq: vi.fn().mockReturnThis(),
+            order: vi.fn().mockReturnThis(),
+            limit: vi.fn().mockResolvedValue({ data: [] }),
+          };
+        }
+        return {
+          select: vi.fn((cols: string) => {
+            selects[table] = cols;
+            if (cols.includes('private')) {
+              throw new Error('column messages.private does not exist');
+            }
+            return {
+              eq: vi.fn().mockReturnThis(),
+              order: vi.fn().mockReturnThis(),
+              limit: vi.fn().mockResolvedValue({
+                data: [
+                  {
+                    id: 'm-reg',
+                    sender_type: 'customer',
+                    content_type: 'text',
+                    content_text: 'oi',
+                    created_at: '2026-11-04T09:00:00Z',
+                  },
+                ],
+              }),
+            };
+          }),
+        };
+      }),
+    } as any;
+
+    const res = await executeObterContextoRecente(mockDb, context, { lead_id: 'lead-reg' });
+    expect(res.structuredContent?.ok).toBe(true);
+    expect(selects.messages).toBeDefined();
+    expect(selects.messages.includes('private')).toBe(false);
+    expect((res.structuredContent?.mensagens as any[])).toHaveLength(1);
+  });
+
+  it('3c. obter_contexto_recente: notas filtram contato e conta, com ordem e teto', async () => {
+    const eqCalls: Array<[string, string, string]> = [];
+    const notesBuilder: any = {
+      select: vi.fn().mockReturnThis(),
+      eq: vi.fn((col: string, val: string) => {
+        eqCalls.push(['contact_notes', col, val]);
+        return notesBuilder;
+      }),
+      order: vi.fn((col: string, opts: any) => {
+        eqCalls.push(['contact_notes', 'order', `${col}:${opts?.ascending}`]);
+        return notesBuilder;
+      }),
+      limit: vi.fn().mockResolvedValue({
+        data: [
+          { id: 'nota-b', note_text: 'B', created_at: '2026-11-04T11:00:00Z' },
+          { id: 'nota-a', note_text: 'A', created_at: '2026-11-04T09:00:00Z' },
+        ],
+      }),
+    };
+    const mockDb = {
+      from: vi.fn((table: string) => {
+        if (table === 'conversations') {
+          return {
+            select: vi.fn().mockReturnThis(),
+            eq: vi.fn().mockReturnThis(),
+            order: vi.fn().mockReturnThis(),
+            limit: vi.fn().mockReturnThis(),
+            maybeSingle: vi.fn().mockResolvedValue({ data: { id: 'conv-notas' } }),
+          };
+        }
+        if (table === 'contact_notes') return notesBuilder;
+        return {
+          select: vi.fn().mockReturnThis(),
+          eq: vi.fn().mockReturnThis(),
+          order: vi.fn().mockReturnThis(),
+          limit: vi.fn().mockResolvedValue({ data: [] }),
+        };
+      }),
+    } as any;
+
+    const res = await executeObterContextoRecente(mockDb, context, { lead_id: 'lead-notas', limite: 7 });
+    expect(eqCalls).toContainEqual(['contact_notes', 'contact_id', 'lead-notas']);
+    expect(eqCalls).toContainEqual(['contact_notes', 'account_id', context.accountId]);
+    expect(eqCalls).toContainEqual(['contact_notes', 'order', 'created_at:false']);
+    expect(notesBuilder.limit).toHaveBeenCalledWith(7);
+    const notas = res.structuredContent?.notas_internas as any[];
+    expect(notas.map((n) => n.id)).toEqual(['nota-a', 'nota-b']);
+  });
+
+  it('3d. obter_contexto_recente: falha de notas não derruba as mensagens', async () => {
+    const mockDb = {
+      from: vi.fn((table: string) => {
+        if (table === 'conversations') {
+          return {
+            select: vi.fn().mockReturnThis(),
+            eq: vi.fn().mockReturnThis(),
+            order: vi.fn().mockReturnThis(),
+            limit: vi.fn().mockReturnThis(),
+            maybeSingle: vi.fn().mockResolvedValue({ data: { id: 'conv-falha' } }),
+          };
+        }
+        if (table === 'contact_notes') {
+          return {
+            select: vi.fn().mockReturnThis(),
+            eq: vi.fn().mockReturnThis(),
+            order: vi.fn().mockReturnThis(),
+            limit: vi.fn().mockResolvedValue({ data: null, error: { message: 'notes down' } }),
+          };
+        }
+        return {
+          select: vi.fn().mockReturnThis(),
+          eq: vi.fn().mockReturnThis(),
+          order: vi.fn().mockReturnThis(),
+          limit: vi.fn().mockResolvedValue({
+            data: [
+              {
+                id: 'm1',
+                sender_type: 'customer',
+                content_type: 'text',
+                content_text: 'oi',
+                created_at: '2026-11-04T09:00:00Z',
+              },
+            ],
+          }),
+        };
+      }),
+    } as any;
+
+    const res = await executeObterContextoRecente(mockDb, context, { lead_id: 'lead-falha' });
+    expect(res.structuredContent?.ok).toBe(true);
+    expect((res.structuredContent?.mensagens as any[])).toHaveLength(1);
+    expect(res.structuredContent?.notas_internas).toEqual([]);
+    expect(res.structuredContent?.total_notas_internas).toBe(0);
+    expect(res.structuredContent?.notas_internas_ok).toBe(false);
+  });
+
+  it('3e. obter_contexto_recente: nota de outra conta não aparece', async () => {
+    let noteContact = '';
+    let noteAccount = '';
+    const notesBuilder: any = {
+      select: vi.fn().mockReturnThis(),
+      eq: vi.fn((col: string, val: string) => {
+        if (col === 'contact_id') noteContact = val;
+        if (col === 'account_id') noteAccount = val;
+        return notesBuilder;
+      }),
+      order: vi.fn().mockReturnThis(),
+      limit: vi.fn(async () => {
+        const isOwnAccount = noteAccount === context.accountId;
+        return {
+          data: [
+            isOwnAccount
+              ? { id: 'nota-ok', note_text: 'da conta certa', created_at: '2026-11-04T09:00:00Z' }
+              : { id: 'nota-alheia', note_text: 'de outra conta', created_at: '2026-11-04T09:00:00Z' },
+          ],
+        };
+      }),
+    };
+    const mockDb = {
+      from: vi.fn((table: string) => {
+        if (table === 'conversations') {
+          return {
+            select: vi.fn().mockReturnThis(),
+            eq: vi.fn().mockReturnThis(),
+            order: vi.fn().mockReturnThis(),
+            limit: vi.fn().mockReturnThis(),
+            maybeSingle: vi.fn().mockResolvedValue({ data: { id: 'conv-conta' } }),
+          };
+        }
+        if (table === 'contact_notes') return notesBuilder;
+        return {
+          select: vi.fn().mockReturnThis(),
+          eq: vi.fn().mockReturnThis(),
+          order: vi.fn().mockReturnThis(),
+          limit: vi.fn().mockResolvedValue({ data: [] }),
+        };
+      }),
+    } as any;
+
+    const res = await executeObterContextoRecente(mockDb, context, { lead_id: 'lead-conta' });
+    expect(noteContact).toBe('lead-conta');
+    expect(noteAccount).toBe(context.accountId);
+    expect((res.structuredContent?.notas_internas as any[]).map((n) => n.id)).toEqual(['nota-ok']);
   });
 
   it('4. buscar_matches_lead: retorna correspondências e código Meus Imóveis sem recalcular', async () => {
