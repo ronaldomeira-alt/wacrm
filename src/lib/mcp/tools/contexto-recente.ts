@@ -35,7 +35,11 @@ export async function executeObterContextoRecente(
     .limit(1)
     .maybeSingle();
 
-  if (convErr || !conv) {
+  if (convErr) {
+    throw new Error(`Falha ao localizar conversa: ${convErr.message}`);
+  }
+
+  if (!conv) {
     return {
       content: [
         {

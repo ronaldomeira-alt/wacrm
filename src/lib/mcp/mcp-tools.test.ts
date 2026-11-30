@@ -462,6 +462,27 @@ describe('WACRM MCP Tools Unit Tests', () => {
     expect((res.structuredContent?.notas_internas as any[]).map((n) => n.id)).toEqual(['nota-ok']);
   });
 
+  it('3f. obter_contexto_recente: erro ao localizar conversa não vira ok:true', async () => {
+    const mockDb = {
+      from: vi.fn((table: string) => {
+        if (table === 'conversations') {
+          return {
+            select: vi.fn().mockReturnThis(),
+            eq: vi.fn().mockReturnThis(),
+            order: vi.fn().mockReturnThis(),
+            limit: vi.fn().mockReturnThis(),
+            maybeSingle: vi.fn().mockResolvedValue({ data: null, error: { message: 'db down' } }),
+          };
+        }
+        throw new Error('não deveria consultar outra tabela');
+      }),
+    } as any;
+
+    await expect(
+      executeObterContextoRecente(mockDb, context, { lead_id: 'lead-erro' })
+    ).rejects.toThrow('Falha ao localizar conversa: db down');
+  });
+
   it('4. buscar_matches_lead: retorna correspondências e código Meus Imóveis sem recalcular', async () => {
     const builder: any = {
       select: vi.fn().mockReturnThis(),
