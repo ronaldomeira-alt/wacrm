@@ -35,7 +35,11 @@ export async function executeObterContextoRecente(
     .limit(1)
     .maybeSingle();
 
-  if (convErr || !conv) {
+  if (convErr) {
+    throw new Error(`Falha ao localizar conversa: ${convErr.message}`);
+  }
+
+  if (!conv) {
     return {
       content: [
         {
@@ -66,7 +70,6 @@ export async function executeObterContextoRecente(
       content_type,
       content_text,
       transcript_text,
-      private,
       created_at
     `)
     .eq('conversation_id', conv.id)
@@ -98,10 +101,40 @@ export async function executeObterContextoRecente(
       remetente_tipo: m.sender_type,
       tipo_conteudo: m.content_type,
       texto: textoFinal,
-      is_nota_interna: m.private === true,
+      // Notas internas vivem em contact_notes (por contato), não em messages.
+      is_nota_interna: false,
       enviado_em: m.created_at,
     };
   });
+
+  // 3. Notas internas do contato (por contato, não por conversa).
+  // Leitura em canal separado: falha de notas não derruba as mensagens.
+  let notasInternas: Array<{ id: string; texto: string; criado_em: string | null }> = [];
+  let notasInternasOk = true;
+  try {
+    const { data: notaRows, error: notaErr } = await db
+      .from('contact_notes')
+      .select('id, note_text, created_at')
+      .eq('contact_id', leadId)
+      .eq('account_id', accountId)
+      .order('created_at', { ascending: false })
+      .limit(limit);
+
+    if (notaErr) throw notaErr;
+
+    // veio do mais recente para o mais antigo; entrega em ordem cronológica
+    notasInternas = (notaRows || [])
+      .slice()
+      .reverse()
+      .map((nota: { id: string; note_text: string | null; created_at: string | null }) => ({
+        id: nota.id,
+        texto: nota.note_text ?? '',
+        criado_em: nota.created_at,
+      }));
+  } catch {
+    notasInternas = [];
+    notasInternasOk = false;
+  }
 
   const payload = {
     ok: true,
@@ -110,6 +143,9 @@ export async function executeObterContextoRecente(
     total_mensagens: mensagensFormatadas.length,
     limite: limit,
     mensagens: mensagensFormatadas,
+    notas_internas: notasInternas,
+    total_notas_internas: notasInternas.length,
+    notas_internas_ok: notasInternasOk,
   };
 
   return {
