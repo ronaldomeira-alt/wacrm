@@ -42,6 +42,7 @@ import {
   getRecipientStatus,
 } from '@/lib/broadcast-status';
 import { useBroadcastSending } from '@/hooks/use-broadcast-sending';
+import { useResolvedMediaSrc } from '@/lib/inbox/use-resolved-media-src';
 import { ExternalCampaignReview } from '@/components/campaigns/external-campaign-review';
 import { useTranslations } from 'next-intl';
 
@@ -175,6 +176,10 @@ export default function CampaignDetailPage() {
   const [confirmCancel, setConfirmCancel] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   const [sending, setSending] = useState(false);
+  // DEM-018 v2.1: a historical external campaign's header may be a
+  // legacy chat-media URL — resolve it for preview (R2 public passes
+  // through synchronously).
+  const { src: resolvedHeaderSrc } = useResolvedMediaSrc(campaign?.header_media_url ?? undefined);
 
   async function fetchData() {
     try {
@@ -546,10 +551,10 @@ export default function CampaignDetailPage() {
               {t('messageTemplate')}
             </p>
             <p className="whitespace-pre-wrap text-sm text-foreground">{campaign.message_text}</p>
-            {campaign.header_media_url && (
+            {resolvedHeaderSrc && (
               // eslint-disable-next-line @next/next/no-img-element
               <img
-                src={campaign.header_media_url}
+                src={resolvedHeaderSrc}
                 alt="Campaign"
                 className="mt-2 max-h-32 rounded-lg border border-border object-contain"
               />

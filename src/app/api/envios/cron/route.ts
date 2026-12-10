@@ -6,6 +6,7 @@ import { getOrCreateConnection, isConnected, getConnectionStatus, waitForOpen } 
 import { sendText, sendImageWithCaption, BaileysSendError } from '@/lib/baileys/send'
 import { randomAttemptDelayMs } from '@/lib/envios/lote-engine'
 import { sendPushToAccount } from '@/lib/push/send'
+import { resolveMediaUrlForSend } from '@/lib/storage/resolve-media-for-send'
 
 /**
  * Envios queue tick — mirrors GET /api/automations/cron (same
@@ -125,10 +126,30 @@ export async function GET(request: Request) {
     try {
       console.log(`[envios/cron] Processando lead ${lead.id} (${lead.telefone}) no lote ${lote.id}...`)
       if (envio.mensagem_imagem_url) {
+        // DEM-018: a historical envio may point at a legacy public
+        // `chat-media` URL — the bucket is private, so Baileys can only
+        // fetch it after re-signing for the owning account (fail-closed
+        // tenant check inside resolveMediaUrlForSend; a mismatch or a
+        // malformed legacy URL throws and the lead is marked `falhou`
+        // by the catch below instead of sending a dead/raw URL). R2
+        // public URLs resolve in-process and external links pass
+        // through unchanged.
+        let imageUrl: string
+        try {
+          imageUrl = await resolveMediaUrlForSend(envio.mensagem_imagem_url as string, {
+            accountId: envio.account_id as string,
+          })
+        } catch (err) {
+          // Preserve the fail-closed reason (e.g. cross-tenant legacy
+          // URL) in the lead's `erro` instead of the generic send copy.
+          throw new BaileysSendError(
+            err instanceof Error ? err.message : 'Falha ao enviar imagem',
+          )
+        }
         await sendImageWithCaption(
           envio.account_id as string,
           lead.telefone as string,
-          envio.mensagem_imagem_url as string,
+          imageUrl,
           lead.mensagem as string,
         )
       } else {

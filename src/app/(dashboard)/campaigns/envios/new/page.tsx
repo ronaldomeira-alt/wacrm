@@ -23,12 +23,9 @@ import { Card, CardContent } from '@/components/ui/card';
 import { splitIntoLotes, variantIndexForPosition, MAX_LOTES } from '@/lib/envios/lote-engine';
 import { parseCampaignFile, type ParsedCampaignFile } from '@/lib/envios/parse-campaign-file';
 import { parseManualRecipients } from '@/lib/envios/parse-manual-recipients';
-import {
-  uploadAccountMedia,
-  deleteAccountMedia,
-  CHAT_MEDIA_BUCKET,
-  MEDIA_MAX_BYTES_BY_KIND,
-} from '@/lib/storage/upload-media';
+import { MEDIA_MAX_BYTES_BY_KIND } from '@/lib/storage/upload-media';
+import { presignAndUpload } from '@/lib/storage/upload-media-r2';
+import { useResolvedMediaSrc } from '@/lib/inbox/use-resolved-media-src';
 
 /** Generous cap on the campaign JSON file — a few thousand leads is still tiny as text. */
 const CAMPAIGN_FILE_MAX_BYTES = 5 * 1024 * 1024;
@@ -53,8 +50,12 @@ export default function NewEnvioPage() {
   // Manual creation fields
   const [mensagem, setMensagem] = useState('');
   const [recipientsText, setRecipientsText] = useState('');
+  // DEM-018 v2.1: manual image uploads go to R2 public
+  // ('template-header' purpose) — `manualImageUrl` holds the durable
+  // publicUrl persisted as `mensagem_imagem_url`. Public R2 objects are
+  // permanent by design, so replacing/removing the image intentionally
+  // does NOT delete the previous object (same as template-manager.tsx).
   const [manualImageUrl, setManualImageUrl] = useState<string>('');
-  const [manualImagePath, setManualImagePath] = useState<string | null>(null);
   const [uploadingImage, setUploadingImage] = useState(false);
   const imageInputRef = useRef<HTMLInputElement>(null);
 
@@ -105,6 +106,12 @@ export default function NewEnvioPage() {
     return parsedJson?.imagemUrl ?? null;
   }, [mode, manualImageUrl, parsedJson]);
 
+  // Previews: a legacy chat-media URL (manual paste is impossible here,
+  // but a JSON-imported `imagemUrl` can be one) resolves via
+  // /api/media/resolve; R2 public URLs pass through synchronously.
+  const { src: manualImagePreviewSrc } = useResolvedMediaSrc(manualImageUrl || undefined);
+  const { src: activeImagePreviewSrc } = useResolvedMediaSrc(activeImageUrl ?? undefined);
+
   // Adjust default lotes if leads grow
   const loteSizes = useMemo(() => splitIntoLotes(leads.length, numeroLotes), [leads.length, numeroLotes]);
 
@@ -128,13 +135,11 @@ export default function NewEnvioPage() {
     }
     setUploadingImage(true);
     try {
-      const { publicUrl, path } = await uploadAccountMedia(CHAT_MEDIA_BUCKET, file);
-      const prevPath = manualImagePath;
-      setManualImagePath(path);
-      setManualImageUrl(publicUrl);
-      if (prevPath) {
-        void deleteAccountMedia(CHAT_MEDIA_BUCKET, prevPath).catch(() => {});
+      const { publicUrl } = await presignAndUpload('template-header', 'image', file);
+      if (!publicUrl) {
+        throw new Error('Upload succeeded but no public URL was returned');
       }
+      setManualImageUrl(publicUrl);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : t('uploadFailed'));
     } finally {
@@ -143,10 +148,8 @@ export default function NewEnvioPage() {
   }
 
   function removeManualImage() {
-    if (manualImagePath) {
-      void deleteAccountMedia(CHAT_MEDIA_BUCKET, manualImagePath).catch(() => {});
-    }
-    setManualImagePath(null);
+    // Public R2 objects are permanent (no delete path for public
+    // visibility) — removing here only detaches it from this envio.
     setManualImageUrl('');
     if (imageInputRef.current) imageInputRef.current.value = '';
   }
@@ -308,11 +311,11 @@ export default function NewEnvioPage() {
               {/* Imagem opcional */}
               <div className="space-y-1.5">
                 <Label>{t('fieldImage')}</Label>
-                {manualImageUrl ? (
+                {manualImagePreviewSrc ? (
                   <div className="flex items-center gap-3 rounded-lg border border-border bg-muted/20 p-2.5">
                     {/* eslint-disable-next-line @next/next/no-img-element */}
                     <img
-                      src={manualImageUrl}
+                      src={manualImagePreviewSrc}
                       alt="Preview"
                       className="h-16 w-16 rounded object-cover border border-border"
                     />
@@ -428,12 +431,12 @@ export default function NewEnvioPage() {
           {/* Prévia dos lotes e leads para ambos os modos */}
           {leads.length > 0 && (
             <>
-              {activeImageUrl && (
+              {activeImagePreviewSrc && (
                 <div className="rounded-lg border border-border bg-muted/20 p-3">
                   <p className="text-xs font-medium text-foreground mb-2">Imagem anexada ao envio:</p>
                   {/* eslint-disable-next-line @next/next/no-img-element */}
                   <img
-                    src={activeImageUrl}
+                    src={activeImagePreviewSrc}
                     alt=""
                     className="h-24 rounded object-cover border border-border"
                   />

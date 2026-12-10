@@ -4,6 +4,7 @@ import { useState } from 'react';
 import { createClient } from '@/lib/supabase/client';
 import { Broadcast, BroadcastRecipient } from '@/types';
 import { resolveExternalMessage } from '@/lib/whatsapp/external-message';
+import { useResolvedMediaSrc, resolveMediaKeys } from '@/lib/inbox/use-resolved-media-src';
 import { Button } from '@/components/ui/button';
 import { Textarea } from '@/components/ui/textarea';
 import { toast } from 'sonner';
@@ -52,6 +53,9 @@ export function ExternalCampaignReview({ campaign, recipients, onRefresh }: Prop
   const [busyId, setBusyId] = useState<string | null>(null);
   const [approving, setApproving] = useState(false);
   const [exporting, setExporting] = useState(false);
+  // DEM-018 v2.1: historical external creatives may be legacy
+  // chat-media URLs — resolve for preview (R2 public passes through).
+  const { src: resolvedCreativeSrc } = useResolvedMediaSrc(campaign.header_media_url ?? undefined);
 
   const isApproved = Boolean(campaign.approved_at);
   const template = campaign.message_text ?? '';
@@ -190,6 +194,16 @@ export function ExternalCampaignReview({ campaign, recipients, onRefresh }: Prop
         order: i + 1,
       }));
 
+      // DEM-018 v2.1: the creative must be fetchable by the external
+      // executor at export time. A legacy chat-media URL is resolved
+      // to a short-lived (10 min) signed URL via the same batch
+      // resolver — fetch it promptly after export. R2 public URLs
+      // pass through unchanged (durable).
+      const creativeUrl = campaign.header_media_url
+        ? (await resolveMediaKeys([campaign.header_media_url])).get(campaign.header_media_url) ??
+          campaign.header_media_url
+        : null;
+
       const payload = {
         campaign: {
           id: campaign.id,
@@ -198,10 +212,10 @@ export function ExternalCampaignReview({ campaign, recipients, onRefresh }: Prop
           created_at: campaign.created_at,
           approved_at: campaign.approved_at,
         },
-        // The creative is already a hosted URL (the wizard never
-        // uploads a local file for 'external' campaigns) — Claude Code
-        // fetches it itself. No binary bundling needed.
-        creative: campaign.header_media_url ? { url: campaign.header_media_url } : null,
+        // The creative is a hosted URL (the wizard never uploads a
+        // local file for 'external' campaigns) — Claude Code fetches
+        // it itself. No binary bundling needed.
+        creative: creativeUrl ? { url: creativeUrl } : null,
         // A/B/C+ variants (migration 081) — consumed by Envios'
         // parse-campaign-file.ts, which rotates leads through this
         // array round-robin per lote. Omitted entirely for a
@@ -361,10 +375,10 @@ export function ExternalCampaignReview({ campaign, recipients, onRefresh }: Prop
                   )}
                 </div>
 
-                {campaign.header_media_url && (
+                {resolvedCreativeSrc && (
                   // eslint-disable-next-line @next/next/no-img-element
                   <img
-                    src={campaign.header_media_url}
+                    src={resolvedCreativeSrc}
                     alt="Creative"
                     className="mb-2 max-h-32 rounded-lg border border-border object-contain"
                   />

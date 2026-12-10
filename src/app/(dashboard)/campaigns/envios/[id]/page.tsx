@@ -19,6 +19,7 @@ import {
 import type { Envio, EnvioLote, EnvioLead } from '@/types';
 import { getLoteStatus, getEnvioLeadStatus } from '@/lib/envio-status';
 import { isLoteBlocked, estimateRemainingMs } from '@/lib/envios/lote-engine';
+import { useResolvedMediaSrc } from '@/lib/inbox/use-resolved-media-src';
 
 const POLL_INTERVAL_MS = 5_000;
 
@@ -39,6 +40,9 @@ export default function EnvioDetailPage() {
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const pollTimer = useRef<ReturnType<typeof setInterval> | null>(null);
+  // DEM-018 v2.1: a historical envio's image may be a legacy
+  // chat-media URL — resolve for preview (R2 public passes through).
+  const { src: resolvedImageSrc } = useResolvedMediaSrc(envio?.mensagem_imagem_url ?? undefined);
 
   async function fetchData() {
     try {
@@ -201,10 +205,10 @@ export default function EnvioDetailPage() {
         )}
       </div>
 
-      {envio.mensagem_imagem_url && (
+      {resolvedImageSrc && (
         // eslint-disable-next-line @next/next/no-img-element
         <img
-          src={envio.mensagem_imagem_url}
+          src={resolvedImageSrc}
           alt=""
           className="max-h-40 rounded-lg border border-border object-contain"
         />
