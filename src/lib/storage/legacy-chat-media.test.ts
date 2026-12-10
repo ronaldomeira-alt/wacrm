@@ -135,6 +135,19 @@ describe("parseLegacyChatMediaUrl", () => {
       legacyUrl(LEGACY_HOST, `account-${ACCT.toUpperCase()}/photo.jpg`),
     );
     expect(parsed?.accountId).toBe(ACCT);
+    // Ciclo 1 (CR R5): the storagePath's first segment is rebuilt from
+    // the normalized UUID, not echoed raw — signing must not depend on
+    // the case the historical URL carried.
+    expect(parsed?.storagePath).toBe(`account-${ACCT}/photo.jpg`);
+  });
+
+  it("rejects a literal .. segment before URL normalization can collapse it into another account", () => {
+    const OTHER = "99999999-8888-7777-6666-555555555555";
+    // Without the raw-segment pre-check, `new URL()` would collapse
+    // this to chat-media/account-<OTHER>/photo.jpg and parse as OTHER.
+    const sneaky = legacyUrl(LEGACY_HOST, `account-${ACCT}/../account-${OTHER}/photo.jpg`);
+    expect(parseLegacyChatMediaUrl(sneaky)).toBeNull();
+    expect(isLegacyChatMediaUrl(sneaky)).toBe(false);
   });
 
   it("decodes percent-encoded filename characters into the storage path", () => {

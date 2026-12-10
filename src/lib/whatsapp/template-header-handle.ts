@@ -23,7 +23,12 @@ const ALLOWED_IMAGE_TYPES = ['image/jpeg', 'image/png']
 export async function ensureImageHeaderHandle(
   payload: TemplatePayload,
   accessToken: string,
-  accountId?: string,
+  // Required (DEM-018 Ciclo 1): the resolve below signs with
+  // service_role-equivalent power and fails closed without a tenant —
+  // both production callers (templates/submit, templates/[id]) already
+  // pass the session accountId, so there is no legitimate anonymous
+  // call.
+  accountId: string,
 ): Promise<void> {
   if (payload.header_type !== 'image') return
   if (payload.header_handle) return // already have one

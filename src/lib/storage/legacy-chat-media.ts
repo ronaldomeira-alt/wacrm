@@ -95,6 +95,16 @@ export function parseLegacyChatMediaUrl(
   // Raw whitespace/control chars can never appear in a minted URL.
   if (/[\s\\]/.test(input)) return null;
 
+  // Reject literal `..` segments on the RAW string, before `new URL()`
+  // normalizes them away (DEM-018 Ciclo 1 hardening). Without this a
+  // path like `account-<A>/../account-<B>/file` collapses during URL
+  // parsing and only the surviving segment is ever inspected — still
+  // tenant-checked downstream, but a minted legacy reference never
+  // contains a raw `..` segment, so refuse it outright instead of
+  // trusting the post-normalization residue. (A filename merely
+  // containing `..` inside a longer segment is unaffected.)
+  if (input.split("/").some((segment) => segment === "..")) return null;
+
   let url: URL;
   try {
     url = new URL(input);
@@ -152,9 +162,16 @@ export function parseLegacyChatMediaUrl(
   const accountMatch = ACCOUNT_SEGMENT_RE.exec(segments[0]);
   if (!accountMatch) return null;
 
+  const accountId = accountMatch[1].toLowerCase();
   return {
-    storagePath: segments.join("/"),
-    accountId: accountMatch[1].toLowerCase(),
+    // Rebuild the first segment from the normalized (lowercased) UUID
+    // instead of echoing the raw decoded segment (DEM-018 Ciclo 1,
+    // CR R5): account folders are minted lowercase, and signing the
+    // exact storage path must not depend on the case a historical URL
+    // happened to carry. Remaining segments keep their decoded case —
+    // filenames are case-sensitive in storage.
+    storagePath: [`account-${accountId}`, ...segments.slice(1)].join("/"),
+    accountId,
   };
 }
 

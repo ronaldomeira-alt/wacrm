@@ -66,7 +66,13 @@ async function resolvePublicKeyToSignedUrl(key: string): Promise<string> {
  *    the send core — so this is a defensive passthrough, not a real
  *    code path.
  *  - anything else — a bare R2 key — is private media, signed into a
- *    short-TTL GET URL.
+ *    short-TTL GET URL. Fail-closed like the legacy branch (DEM-018
+ *    Ciclo 1): the caller MUST pass its `accountId`, the key's first
+ *    segment must be that account (`<accountId>/…` or the legacy
+ *    `account-<accountId>/…` shape), traversal/control characters are
+ *    rejected, and the `media_objects` lookup is account-scoped — a
+ *    bare key is never signed on behalf of an unknown or foreign
+ *    tenant just because it exists in the bucket.
  */
 export async function resolveMediaUrlForSend(
   mediaUrl: string,
@@ -122,6 +128,39 @@ export async function resolveMediaUrlForSend(
     return mediaUrl;
   }
 
+  // Private R2 key (DEM-018 Ciclo 1 — HIGH finding, fail-closed tenant
+  // check): this branch runs with service_role-equivalent signing
+  // power, and its inputs now include client-controlled values
+  // (`headerMediaUrl` overrides, envios `imagem_url`). Without this
+  // gate any authenticated user could have another tenant's private
+  // key signed and delivered to a phone they control (IDOR). Mirror
+  // the legacy branch and POST /api/media/resolve: accountId is
+  // mandatory, traversal/control characters never sign, and the
+  // key's first segment must be the caller's account. All of this
+  // throws BEFORE the try/catch below so a DB-lookup failure can
+  // never swallow the tenant rejection into the HEIC fallback.
+  const accountId = options?.accountId;
+  if (!accountId) {
+    throw new Error(
+      "accountId is required to sign a private R2 media key for send (fail-closed, DEM-018).",
+    );
+  }
+  if (
+    mediaUrl.includes("..") ||
+    mediaUrl.includes("\\") ||
+    /[\u0000-\u001f\u007f]/.test(mediaUrl)
+  ) {
+    throw new Error(
+      "Malformed private R2 media key; refusing to sign it for send (DEM-018).",
+    );
+  }
+  const segment = mediaUrl.split("/")[0];
+  if (segment !== accountId && segment !== `account-${accountId}`) {
+    throw new Error(
+      "Private R2 media key belongs to a different account; refusing to sign it for send (DEM-018).",
+    );
+  }
+
   // Check if this R2 key is an original HEIC that has a normalized JPEG key
   let targetKey = mediaUrl;
   try {
@@ -130,6 +169,7 @@ export async function resolveMediaUrlForSend(
       .from("media_objects")
       .select("account_id, normalized_key, processing_status, content_type")
       .eq("object_key", mediaUrl)
+      .eq("account_id", accountId)
       .maybeSingle();
 
     if (row?.normalized_key) {
@@ -143,8 +183,11 @@ export async function resolveMediaUrlForSend(
       if (row?.processing_status === "failed") {
         throw new Error("A imagem não pôde ser convertida para envio ao WhatsApp.");
       }
-      // On-demand synchronous normalization fallback so send never fails
-      const accountId = row?.account_id || mediaUrl.split("/")[0].replace(/^account-/, "");
+      // On-demand synchronous normalization fallback so send never fails.
+      // Use the caller-verified accountId above — never `row.account_id`
+      // (with the account-scoped lookup it could only be ours, and the
+      // segment-derived fallback it replaces silently trusted whichever
+      // tenant the key named).
       console.log(`[resolveMediaUrlForSend] Normalizing HEIC on-demand for key: ${mediaUrl}`);
       const normResult = await normalizeMediaObjectInR2({
         objectKey: mediaUrl,

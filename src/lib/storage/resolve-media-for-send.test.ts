@@ -92,8 +92,46 @@ describe('resolveMediaUrlForSend', () => {
 
   it('scenario 9: resolves a bare private R2 key to a short-TTL signed URL', async () => {
     const key = 'acct-A/document/2026/09/contrato.pdf'
-    const resolved = await resolveMediaUrlForSend(key)
+    const resolved = await resolveMediaUrlForSend(key, { accountId: 'acct-A' })
     expect(resolved).toBe(`https://fake-r2-endpoint.example/signed/${key}`)
+  })
+
+  // --- DEM-018 Ciclo 1 (HIGH): private R2 branch is fail-closed ---
+  // The signing branch must never mint a URL for a key whose first
+  // segment is not the caller's account — the inputs reaching it
+  // (broadcast header overrides, envios imagem_url) are
+  // client-controlled.
+
+  it('DEM-018 Ciclo 1: refuses to sign a private R2 key when accountId is missing', async () => {
+    const key = 'acct-A/document/2026/09/contrato.pdf'
+    await expect(resolveMediaUrlForSend(key)).rejects.toThrow(/accountId is required/)
+    await expect(resolveMediaUrlForSend(key, {})).rejects.toThrow(/accountId is required/)
+  })
+
+  it('DEM-018 Ciclo 1: refuses to sign a private R2 key belonging to another tenant (IDOR)', async () => {
+    const key = 'acct-B/document/2026/09/contrato.pdf'
+    await expect(resolveMediaUrlForSend(key, { accountId: 'acct-A' })).rejects.toThrow(
+      /different account/,
+    )
+  })
+
+  it('DEM-018 Ciclo 1: still signs a legacy account-<uuid> shaped private key for its owner', async () => {
+    const key = 'account-acct-A/document/2026/09/contrato.pdf'
+    await expect(resolveMediaUrlForSend(key, { accountId: 'acct-A' })).resolves.toBe(
+      `https://fake-r2-endpoint.example/signed/${key}`,
+    )
+  })
+
+  it('DEM-018 Ciclo 1: rejects traversal/backslash/control characters in a private R2 key', async () => {
+    await expect(
+      resolveMediaUrlForSend('acct-A/../acct-B/secret.pdf', { accountId: 'acct-A' }),
+    ).rejects.toThrow(/Malformed private R2 media key/)
+    await expect(
+      resolveMediaUrlForSend('acct-A\\document\\secret.pdf', { accountId: 'acct-A' }),
+    ).rejects.toThrow(/Malformed private R2 media key/)
+    await expect(
+      resolveMediaUrlForSend('acct-A/document/secret\u0007.pdf', { accountId: 'acct-A' }),
+    ).rejects.toThrow(/Malformed private R2 media key/)
   })
 
   // --- DEM-018: legacy chat-media signing (fail-closed) ---
