@@ -23,6 +23,12 @@ const ALLOWED_IMAGE_TYPES = ['image/jpeg', 'image/png']
 export async function ensureImageHeaderHandle(
   payload: TemplatePayload,
   accessToken: string,
+  // Required (DEM-018 Ciclo 1): the resolve below signs with
+  // service_role-equivalent power and fails closed without a tenant —
+  // both production callers (templates/submit, templates/[id]) already
+  // pass the session accountId, so there is no legitimate anonymous
+  // call.
+  accountId: string,
 ): Promise<void> {
   if (payload.header_type !== 'image') return
   if (payload.header_handle) return // already have one
@@ -52,7 +58,7 @@ export async function ensureImageHeaderHandle(
   // guard above (which validates the literal stored value) and before
   // the redirect:'manual' fetch below — our own link 302s, and a
   // manual-redirect fetch would otherwise treat that as a failure.
-  const fetchUrl = await resolveMediaUrlForSend(payload.header_media_url)
+  const fetchUrl = await resolveMediaUrlForSend(payload.header_media_url, { accountId })
 
   // Fetch the sample image bytes (works for our uploaded media and for
   // a manually-pasted public link).

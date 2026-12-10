@@ -9,7 +9,24 @@ import { __resetRateLimitForTests } from '@/lib/rate-limit'
 // happens to belong to someone else.
 // ---------------------------------------------------------------------------
 
-const CALLER_ACCOUNT = 'acct-A'
+process.env.NEXT_PUBLIC_SUPABASE_URL = 'https://supabase.ronaldomeira.com.br'
+
+const CALLER_ACCOUNT = '11111111-2222-3333-4444-555555555555'
+const FOREIGN_ACCOUNT = '99999999-8888-7777-6666-555555555555'
+
+type LegacySignResult = { data: { signedUrl: string } | null; error: { message: string } | null }
+const legacySign = vi.hoisted(() =>
+  vi.fn(async (path: string, ttl: number): Promise<LegacySignResult> => ({
+    data: { signedUrl: `https://signed.example/${path}?ttl=${ttl}` },
+    error: null,
+  })),
+)
+
+vi.mock('@/lib/storage/admin-client', () => ({
+  supabaseAdmin: () => ({
+    storage: { from: vi.fn(() => ({ createSignedUrl: legacySign })) },
+  }),
+}))
 
 let completedPrivateRows: Array<{ object_key: string }> = []
 
@@ -90,6 +107,10 @@ describe('POST /api/media/resolve', () => {
     completedPrivateRows = []
     __resetRateLimitForTests()
     vi.clearAllMocks()
+    legacySign.mockResolvedValue({
+      data: { signedUrl: 'https://signed.example/legacy.jpg?ttl=600' },
+      error: null,
+    })
   })
 
   afterEach(() => {
@@ -104,6 +125,8 @@ describe('POST /api/media/resolve', () => {
     const json = await res.json()
 
     expect(res.status).toBe(200)
+    expect(res.headers.get('cache-control')).toBe('private, no-store')
+    expect(res.headers.get('referrer-policy')).toBe('no-referrer')
     expect(json.resolved).toHaveLength(1)
     expect(json.resolved[0].key).toBe(key)
     expect(json.invalid).toEqual([])
@@ -146,5 +169,101 @@ describe('POST /api/media/resolve', () => {
 
     expect(json.resolved).toEqual([])
     expect(json.invalid).toEqual([key])
+  })
+
+  // --- DEM-018: legacy chat-media URLs ---
+
+  const legacyUrl = (origin: string, account: string, file = 'photo.jpg') =>
+    `${origin}/storage/v1/object/public/chat-media/account-${account}/2026/01/${file}`
+
+  it('DEM-018: signs the caller account\'s own legacy URL (self-hosted + legacy hosted origins) with 600s TTL', async () => {
+    const selfHosted = legacyUrl('https://supabase.ronaldomeira.com.br', CALLER_ACCOUNT)
+    const legacyHosted = legacyUrl('https://advgpexabtbvkvpqxqjl.supabase.co', CALLER_ACCOUNT)
+    legacySign.mockImplementation(async (path: string) => ({
+      data: { signedUrl: `https://signed.example/${path}` },
+      error: null,
+    }))
+
+    const before = Date.now()
+    const res = await resolveKeys([selfHosted, legacyHosted])
+    const json = await res.json()
+
+    expect(res.status).toBe(200)
+    expect(res.headers.get('cache-control')).toBe('private, no-store')
+    expect(res.headers.get('referrer-policy')).toBe('no-referrer')
+    expect(json.invalid).toEqual([])
+    expect(json.resolved.map((r: { key: string }) => r.key)).toEqual([selfHosted, legacyHosted])
+    for (const r of json.resolved) {
+      // 10-minute TTL, not the R2 24h TTL
+      expect(r.expiresAt).toBeGreaterThan(before)
+      expect(r.expiresAt).toBeLessThanOrEqual(Date.now() + 600_000)
+      expect(r.url).toContain(`account-${CALLER_ACCOUNT}/2026/01/photo.jpg`)
+    }
+    expect(legacySign).toHaveBeenCalledWith(
+      `account-${CALLER_ACCOUNT}/2026/01/photo.jpg`,
+      600,
+    )
+  })
+
+  it('DEM-018: never signs another account\'s legacy URL (tenant mismatch -> invalid)', async () => {
+    const foreign = legacyUrl('https://advgpexabtbvkvpqxqjl.supabase.co', FOREIGN_ACCOUNT)
+
+    const res = await resolveKeys([foreign])
+    const json = await res.json()
+
+    expect(res.status).toBe(200)
+    expect(json.resolved).toEqual([])
+    expect(json.invalid).toEqual([foreign])
+    expect(legacySign).not.toHaveBeenCalled()
+  })
+
+  it('DEM-018: a malformed legacy URL (traversal) is invalid and never signed', async () => {
+    const evil = `https://advgpexabtbvkvpqxqjl.supabase.co/storage/v1/object/public/chat-media/account-${CALLER_ACCOUNT}/%2e%2e/secret.jpg`
+
+    const res = await resolveKeys([evil])
+    const json = await res.json()
+
+    expect(res.status).toBe(200)
+    expect(json.resolved).toEqual([])
+    expect(json.invalid).toEqual([evil])
+    expect(legacySign).not.toHaveBeenCalled()
+  })
+
+  it('DEM-018: one failing createSignedUrl moves only that key to invalid (no 500 for the batch)', async () => {
+    const missing = legacyUrl('https://advgpexabtbvkvpqxqjl.supabase.co', CALLER_ACCOUNT, 'missing.jpg')
+    const present = legacyUrl('https://advgpexabtbvkvpqxqjl.supabase.co', CALLER_ACCOUNT, 'present.jpg')
+    legacySign.mockImplementation(async (path: string) =>
+      path.endsWith('missing.jpg')
+        ? { data: null, error: { message: 'Object not found' } }
+        : { data: { signedUrl: `https://signed.example/${path}` }, error: null },
+    )
+
+    const res = await resolveKeys([missing, present])
+    const json = await res.json()
+
+    expect(res.status).toBe(200)
+    expect(json.invalid).toEqual([missing])
+    expect(json.resolved).toHaveLength(1)
+    expect(json.resolved[0].key).toBe(present)
+  })
+
+  it('DEM-018: mixed batch resolves R2 own key + legacy own URL together', async () => {
+    const r2Key = `${CALLER_ACCOUNT}/image/2026/09/mine.png`
+    completedPrivateRows = [{ object_key: r2Key }]
+    const legacy = legacyUrl('https://supabase.ronaldomeira.com.br', CALLER_ACCOUNT)
+
+    const res = await resolveKeys([r2Key, legacy])
+    const json = await res.json()
+
+    expect(res.status).toBe(200)
+    expect(json.invalid).toEqual([])
+    expect(json.resolved.map((r: { key: string }) => r.key).sort()).toEqual([legacy, r2Key].sort())
+  })
+
+  it('DEM-018: 400 responses also carry the no-store headers', async () => {
+    const res = await resolveKeys([])
+    expect(res.status).toBe(400)
+    expect(res.headers.get('cache-control')).toBe('private, no-store')
+    expect(res.headers.get('referrer-policy')).toBe('no-referrer')
   })
 })

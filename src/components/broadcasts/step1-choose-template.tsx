@@ -8,11 +8,11 @@ import { Button } from '@/components/ui/button';
 import { Textarea } from '@/components/ui/textarea';
 import { Input } from '@/components/ui/input';
 import {
-  uploadAccountMedia,
-  deleteAccountMedia,
   MEDIA_MAX_BYTES_BY_KIND,
   ALLOWED_MIME_TYPES_BY_KIND,
 } from '@/lib/storage/upload-media';
+import { presignAndUpload } from '@/lib/storage/upload-media-r2';
+import { useResolvedMediaSrc } from '@/lib/inbox/use-resolved-media-src';
 import {
   Loader2,
   ArrowRight,
@@ -26,9 +26,6 @@ import {
 import { useTranslations } from 'next-intl';
 import { TemplatePickerModal } from './template-picker-modal';
 import { categoryColors } from './template-category-colors';
-
-/** Same bucket message-composer.tsx / template-manager.tsx upload chat/template media to. */
-const CHAT_MEDIA_BUCKET = 'chat-media';
 
 /** Reasonable ceiling on A/B/C+ variants — each is hand-typed here, unlike Envios' N-lotes split. */
 export const MAX_MESSAGE_VARIANTS = 5;
@@ -79,12 +76,18 @@ export function Step1ChooseTemplate({
   const [error, setError] = useState<string | null>(null);
   const [templateModalOpen, setTemplateModalOpen] = useState(false);
 
-  // Upload state for the external-channel image (Tarefa A1). `imagePath`
-  // tracks the last object WE uploaded (not one pasted as a raw URL) so a
-  // replacement upload can best-effort GC the previous object.
+  // Upload state for the external-channel image (Tarefa A1). DEM-018
+  // v2.1: uploads go to R2 public ('template-header' purpose, same as
+  // template-manager.tsx) — `publicUrl` is durable for preview and for
+  // the external executor that fetches it later. Public R2 objects are
+  // permanent by design (/api/media/delete refuses public visibility),
+  // so a replacement upload intentionally does NOT delete the previous
+  // object, exactly like template-manager.tsx.
   const [uploading, setUploading] = useState(false);
-  const [imagePath, setImagePath] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  // A pasted legacy chat-media URL resolves via /api/media/resolve;
+  // an R2 public URL (or any other https link) passes through sync.
+  const { src: resolvedImageSrc } = useResolvedMediaSrc(imageUrl.trim() || undefined);
 
   useEffect(() => {
     async function fetchTemplates() {
@@ -124,13 +127,11 @@ export function Step1ChooseTemplate({
 
     setUploading(true);
     try {
-      const { publicUrl, path } = await uploadAccountMedia(CHAT_MEDIA_BUCKET, file);
-      const previousPath = imagePath;
-      setImagePath(path);
-      onImageUrlChange(publicUrl);
-      if (previousPath) {
-        void deleteAccountMedia(CHAT_MEDIA_BUCKET, previousPath).catch(() => {});
+      const { publicUrl } = await presignAndUpload('template-header', 'image', file);
+      if (!publicUrl) {
+        throw new Error('Upload succeeded but no public URL was returned');
       }
+      onImageUrlChange(publicUrl);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : t('chooseTemplate.uploadFailed'));
     } finally {
@@ -344,10 +345,10 @@ export function Step1ChooseTemplate({
               placeholder={t('chooseTemplate.imagePlaceholder')}
               className="mt-1.5 border-border bg-muted text-foreground placeholder:text-muted-foreground"
             />
-            {imageUrl.trim() && (
+            {resolvedImageSrc && (
               // eslint-disable-next-line @next/next/no-img-element
               <img
-                src={imageUrl.trim()}
+                src={resolvedImageSrc}
                 alt="Preview"
                 className="mt-3 max-h-40 rounded-lg border border-border object-contain"
               />

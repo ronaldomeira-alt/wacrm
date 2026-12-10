@@ -15,6 +15,7 @@ import {
   rateLimitResponse,
   RATE_LIMITS,
 } from '@/lib/rate-limit'
+import { resolveMediaUrlForSend } from '@/lib/storage/resolve-media-for-send'
 
 interface BroadcastResult {
   phone: string
@@ -161,6 +162,42 @@ export async function POST(request: Request) {
     }
     const templateRow = rawTemplateRow ?? null
 
+    // DEM-018: the effective header link (per-recipient override from
+    // `broadcasts.header_media_url`, or the template's stored fallback)
+    // is handed to Meta as a fetchable `link`. A historical legacy
+    // public `chat-media` URL is dead once the bucket is private, so
+    // resolve it here — with this account's tenant check — into a
+    // short-lived signed URL before sendTemplateMessage. R2 public
+    // URLs resolve in-process; external links pass through. A legacy
+    // URL that is malformed or belongs to another account fails closed
+    // per recipient (marked `failed` below) instead of being sent raw.
+    // Resolution is cached per distinct raw link: every recipient in a
+    // dashboard broadcast shares the same override/fallback.
+    const isMediaHeaderTemplate =
+      templateRow?.header_type === 'image' ||
+      templateRow?.header_type === 'video' ||
+      templateRow?.header_type === 'document'
+    const headerLinkCache = new Map<string, string>()
+    async function resolveHeaderLink(raw: string): Promise<string> {
+      const cached = headerLinkCache.get(raw)
+      if (cached) return cached
+      const resolved = await resolveMediaUrlForSend(raw, { accountId })
+      headerLinkCache.set(raw, resolved)
+      return resolved
+    }
+    let resolvedTemplateRow = templateRow
+    let templateHeaderError: string | null = null
+    if (isMediaHeaderTemplate && templateRow?.header_media_url) {
+      try {
+        resolvedTemplateRow = {
+          ...templateRow,
+          header_media_url: await resolveHeaderLink(templateRow.header_media_url),
+        }
+      } catch (err) {
+        templateHeaderError = err instanceof Error ? err.message : 'Failed to resolve header media URL'
+      }
+    }
+
     const results: BroadcastResult[] = []
     let sentCount = 0
     let failedCount = 0
@@ -173,6 +210,38 @@ export async function POST(request: Request) {
           phone: recipient.phone,
           status: 'failed',
           error: 'Invalid phone number format',
+        })
+        failedCount++
+        continue
+      }
+
+      // DEM-018: resolve this recipient's header override (the stored
+      // `broadcasts.header_media_url` the dashboard sends) before Meta
+      // fetches it. An explicit media id needs no link; a recipient
+      // without an override rides the resolved template fallback
+      // above. Fail closed per recipient on a bad legacy link.
+      const rawHeaderOverride = recipient.messageParams?.headerMediaUrl
+      const hasHeaderMediaId = Boolean(recipient.messageParams?.headerMediaId)
+      let effectiveMessageParams = recipient.messageParams
+      let headerResolutionError: string | null = null
+      if (isMediaHeaderTemplate && rawHeaderOverride && !hasHeaderMediaId) {
+        try {
+          effectiveMessageParams = {
+            ...recipient.messageParams,
+            headerMediaUrl: await resolveHeaderLink(rawHeaderOverride),
+          }
+        } catch (err) {
+          headerResolutionError =
+            err instanceof Error ? err.message : 'Failed to resolve header media URL'
+        }
+      } else if (isMediaHeaderTemplate && !rawHeaderOverride && !hasHeaderMediaId && templateHeaderError) {
+        headerResolutionError = templateHeaderError
+      }
+      if (headerResolutionError) {
+        results.push({
+          phone: recipient.phone,
+          status: 'failed',
+          error: headerResolutionError,
         })
         failedCount++
         continue
@@ -192,8 +261,8 @@ export async function POST(request: Request) {
             to: variant,
             templateName: template_name,
             language: template_language || 'en_US',
-            template: templateRow ?? undefined,
-            messageParams: recipient.messageParams,
+            template: resolvedTemplateRow ?? undefined,
+            messageParams: effectiveMessageParams,
             params: recipient.params ?? [],
           })
           sentMessageId = result.messageId

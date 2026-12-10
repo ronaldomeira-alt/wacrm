@@ -27,9 +27,11 @@ import {
   updateAudioDiagnosticSession,
 } from "./audio-telemetry";
 import { retryAsync, withTimeout } from "@/lib/net/with-timeout";
-import { uploadAccountMedia, deleteAccountMedia, CHAT_MEDIA_BUCKET } from "@/lib/storage/upload-media";
+// DEM-018: new voice-note uploads always go to R2; uploadAccountMedia
+// (chat-media) is gone from this path. deleteAccountMedia/CHAT_MEDIA_BUCKET
+// remain only to GC objects uploaded by pre-DEM-018 builds.
+import { deleteAccountMedia, CHAT_MEDIA_BUCKET } from "@/lib/storage/upload-media";
 import { presignAndUpload, deleteR2Media } from "@/lib/storage/upload-media-r2";
-import { isIPhoneSafariPwa } from "./audio-upload-target";
 
 /** Generous for a voice note (opus VOIP encoding keeps these small — a
  *  few hundred KB even at the 5-minute cap) but still finite: the whole
@@ -70,7 +72,6 @@ async function ensureUploaded(
   await patchPendingAudio(record.id, { status: "uploading" });
   audioLog("upload:start", { id: record.id, sizeBytes: record.sizeBytes });
   const file = buildAudioFile(record);
-  const useR2 = isIPhoneSafariPwa();
   const uploadStartedAt = Date.now();
   let uploadAttempts = 0;
 
@@ -78,13 +79,13 @@ async function ensureUploaded(
     const result = await retryAsync(
       (attempt) => {
         uploadAttempts = attempt + 1;
-        audioLog("upload:attempt", { id: record.id, attempt: uploadAttempts, provider: useR2 ? "r2" : "supabase" });
-        const upload = useR2
-          ? presignAndUpload("chat-attachment", "audio", file, { preferSameOriginProxy: true }).then((result) => ({
-              publicUrl: result.key,
-              path: result.key,
-            }))
-          : uploadAccountMedia(CHAT_MEDIA_BUCKET, file);
+        audioLog("upload:attempt", { id: record.id, attempt: uploadAttempts, provider: "r2" });
+        const upload = presignAndUpload("chat-attachment", "audio", file, {
+          preferSameOriginProxy: true,
+        }).then((result) => ({
+          publicUrl: result.key,
+          path: result.key,
+        }));
         return withTimeout(upload, UPLOAD_TIMEOUT_MS, "voice-note upload");
       },
       {
@@ -100,7 +101,7 @@ async function ensureUploaded(
       stage: "uploaded",
       uploadResult: {
         ok: true,
-        provider: useR2 ? "r2" : "supabase",
+        provider: "r2",
         latencyMs: Date.now() - uploadStartedAt,
         attempts: uploadAttempts,
       },
@@ -109,7 +110,7 @@ async function ensureUploaded(
       status: "uploaded",
       mediaUrl: result.publicUrl,
       path: result.path,
-      storageProvider: useR2 ? "r2" : "supabase",
+      storageProvider: "r2",
     });
     cb?.onMediaUrl?.(result.publicUrl);
     cb?.onStatus?.("uploaded");
@@ -121,7 +122,7 @@ async function ensureUploaded(
       stage: "upload_failed",
       uploadResult: {
         ok: false,
-        provider: useR2 ? "r2" : "supabase",
+        provider: "r2",
         latencyMs: Date.now() - uploadStartedAt,
         attempts: uploadAttempts,
         error: msg,

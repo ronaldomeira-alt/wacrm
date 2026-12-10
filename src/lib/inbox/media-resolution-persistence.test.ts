@@ -229,4 +229,52 @@ describe("Media Resolution Persistence & Reopening Flow", () => {
     expect(["sent", "delivered", "read"]).toContain(completedMsg.status);
     expect(completedMsg.id.startsWith("temp-")).toBe(false);
   });
+
+  it("TESTE 11 (DEM-018): URL legada chat-media nao passa direto — resolve via /api/media/resolve e NAO persiste em localStorage", async () => {
+    const acct = "11111111-2222-3333-4444-555555555555";
+    const legacyUrl = `https://advgpexabtbvkvpqxqjl.supabase.co/storage/v1/object/public/chat-media/account-${acct}/2026/01/photo.jpg`;
+    const signedUrl = "https://signed.example/legacy-photo.jpg?token=abc";
+    const expiresAt = Date.now() + 600_000;
+
+    // Unseen legacy URL must NOT be treated as an already-fetchable plain URL
+    expect(getCachedMediaSrc(legacyUrl)).toBeNull();
+
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          resolved: [{ key: legacyUrl, url: signedUrl, expiresAt }],
+          invalid: [],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const resolved = await resolveMediaKeys([legacyUrl]);
+    expect(resolved.get(legacyUrl)).toBe(signedUrl);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(String(fetchMock.mock.calls[0][1]?.body ?? "")).toContain(legacyUrl);
+
+    // In-memory hit immediately afterwards
+    expect(getCachedMediaSrc(legacyUrl)).toBe(signedUrl);
+
+    // Let the persistence debounce (50ms) fire, then prove the legacy
+    // key/signed URL never reached localStorage (10-min TTL, memory-only)
+    await new Promise((r) => setTimeout(r, 80));
+    const storedJson = mockStorage["wacrm_media_resolve_cache_v1"] ?? "";
+    expect(storedJson).not.toContain(legacyUrl);
+    expect(storedJson).not.toContain(signedUrl);
+  });
+
+  it("TESTE 12 (DEM-018): loadPersistedResolutions ignora entradas legadas pre-existentes em localStorage", () => {
+    const acct = "11111111-2222-3333-4444-555555555555";
+    const legacyUrl = `https://advgpexabtbvkvpqxqjl.supabase.co/storage/v1/object/public/chat-media/account-${acct}/2026/01/photo.jpg`;
+    mockStorage["wacrm_media_resolve_cache_v1"] = JSON.stringify({
+      [legacyUrl]: { url: "https://signed.example/stale.jpg", expiresAt: Date.now() + 3_600_000 },
+    });
+
+    loadPersistedResolutions();
+
+    expect(getCachedMediaSrc(legacyUrl)).toBeNull();
+  });
 });

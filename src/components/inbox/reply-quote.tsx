@@ -44,15 +44,18 @@ interface ReplyQuoteProps {
 /** Small 40x40 preview tile shown at the left of the quote. Image messages
  *  resolve `thumbnailUrl` (their own media_url) through the R2 proxy cache
  *  like any other inbound image; video/document thumbnails are already
- *  plain URLs (server-generated previews) and render directly. Content
- *  types with no visual preview (audio/location/template/text) fall back
- *  to a small type icon so the quote still reads as "this was media."
+ *  plain URLs (server-generated previews) and render directly — except
+ *  legacy chat-media URLs (DEM-018), which the hook now resolves to
+ *  signed URLs like any other chat media. Plain https thumbnails pass
+ *  through the hook synchronously, so their rendering is unchanged.
+ *  Content types with no visual preview (audio/location/template/text)
+ *  fall back to a small type icon so the quote still reads as "this
+ *  was media."
  */
 function QuoteThumbnail({ media }: { media: ReplyQuoteMedia }) {
-  const isImage = media.type === "image";
-  const { src } = useResolvedMediaSrc(isImage ? media.thumbnailUrl ?? undefined : undefined);
+  const { src } = useResolvedMediaSrc(media.thumbnailUrl ?? undefined);
 
-  const resolvedUrl = isImage ? src : media.thumbnailUrl;
+  const resolvedUrl = src ?? undefined;
 
   if (resolvedUrl) {
     return (

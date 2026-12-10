@@ -143,9 +143,11 @@ export function TemplateManager() {
   // doesn't take the template off Meta as well as locally.
   const [templateToDelete, setTemplateToDelete] =
     useState<MessageTemplate | null>(null);
-  // Header-image upload (issue #230). Uploads to the account-scoped
-  // chat-media bucket and stores the public URL in header_media_url; the
-  // submit route turns that into a Meta Resumable-Upload handle.
+  // Header-image upload (issue #230). Uploads via presignAndUpload
+  // ('template-header' purpose → R2, public visibility) and stores the
+  // permanent public-media URL in header_media_url; the submit route
+  // turns that into a Meta Resumable-Upload handle. (DEM-018: already
+  // off chat-media — no client-side chat-media upload remains here.)
   const [uploadingHeader, setUploadingHeader] = useState(false);
   const headerFileRef = useRef<HTMLInputElement>(null);
 

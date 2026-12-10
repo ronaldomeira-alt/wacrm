@@ -50,28 +50,28 @@ describe('ensureImageHeaderHandle', () => {
 
   it('is a no-op for non-image headers', async () => {
     const p = payload({ header_type: 'text', header_content: 'Hi' });
-    await ensureImageHeaderHandle(p, 'tok');
+    await ensureImageHeaderHandle(p, 'tok', 'acct-1');
     expect(uploadResumableMedia).not.toHaveBeenCalled();
     expect(p.header_handle).toBeUndefined();
   });
 
   it('is a no-op when a handle already exists', async () => {
     const p = payload({ header_handle: 'existing' });
-    await ensureImageHeaderHandle(p, 'tok');
+    await ensureImageHeaderHandle(p, 'tok', 'acct-1');
     expect(uploadResumableMedia).not.toHaveBeenCalled();
     expect(p.header_handle).toBe('existing');
   });
 
   it('throws an actionable error when META_APP_ID is unset', async () => {
     const p = payload();
-    await expect(ensureImageHeaderHandle(p, 'tok')).rejects.toThrow(/META_APP_ID/);
+    await expect(ensureImageHeaderHandle(p, 'tok', 'acct-1')).rejects.toThrow(/META_APP_ID/);
   });
 
   it('derives + sets header_handle from a valid image URL', async () => {
     vi.stubEnv('META_APP_ID', 'app-1');
     vi.stubGlobal('fetch', vi.fn(async () => imgResponse('image/jpeg', 2048)));
     const p = payload();
-    await ensureImageHeaderHandle(p, 'tok');
+    await ensureImageHeaderHandle(p, 'tok', 'acct-1');
     expect(uploadResumableMedia).toHaveBeenCalledOnce();
     expect(p.header_handle).toBe('HANDLE123');
   });
@@ -79,13 +79,13 @@ describe('ensureImageHeaderHandle', () => {
   it('rejects a non-image content type', async () => {
     vi.stubEnv('META_APP_ID', 'app-1');
     vi.stubGlobal('fetch', vi.fn(async () => imgResponse('text/html')));
-    await expect(ensureImageHeaderHandle(payload(), 'tok')).rejects.toThrow(/JPEG or PNG/);
+    await expect(ensureImageHeaderHandle(payload(), 'tok', 'acct-1')).rejects.toThrow(/JPEG or PNG/);
   });
 
   it('rejects an image over 5 MB', async () => {
     vi.stubEnv('META_APP_ID', 'app-1');
     vi.stubGlobal('fetch', vi.fn(async () => imgResponse('image/png', 6 * 1024 * 1024)));
-    await expect(ensureImageHeaderHandle(payload(), 'tok')).rejects.toThrow(/5 MB/);
+    await expect(ensureImageHeaderHandle(payload(), 'tok', 'acct-1')).rejects.toThrow(/5 MB/);
   });
 
   // Regression: `header_media_url` is caller-supplied and any authenticated
@@ -100,7 +100,7 @@ describe('ensureImageHeaderHandle', () => {
     vi.stubGlobal('fetch', fetchSpy);
 
     const p = payload({ header_media_url: 'http://169.254.169.254/latest/meta-data/' });
-    await expect(ensureImageHeaderHandle(p, 'tok')).rejects.toThrow(/publicly reachable/);
+    await expect(ensureImageHeaderHandle(p, 'tok', 'acct-1')).rejects.toThrow(/publicly reachable/);
 
     expect(isDeliverableUrl).toHaveBeenCalledWith('http://169.254.169.254/latest/meta-data/');
     expect(fetchSpy).not.toHaveBeenCalled();
@@ -113,7 +113,7 @@ describe('ensureImageHeaderHandle', () => {
 
     vi.mocked(isDeliverableUrl).mockResolvedValue(false);
     vi.stubGlobal('fetch', vi.fn(async () => imgResponse()));
-    const blocked = await ensureImageHeaderHandle(payload(), 'tok').catch(
+    const blocked = await ensureImageHeaderHandle(payload(), 'tok', 'acct-1').catch(
       (e: Error) => e.message,
     );
 
@@ -124,7 +124,7 @@ describe('ensureImageHeaderHandle', () => {
         throw new Error('ECONNREFUSED');
       }),
     );
-    const unreachable = await ensureImageHeaderHandle(payload(), 'tok').catch(
+    const unreachable = await ensureImageHeaderHandle(payload(), 'tok', 'acct-1').catch(
       (e: Error) => e.message,
     );
 
@@ -136,7 +136,7 @@ describe('ensureImageHeaderHandle', () => {
     const fetchSpy = vi.fn(async () => imgResponse('image/jpeg', 1024));
     vi.stubGlobal('fetch', fetchSpy);
 
-    await ensureImageHeaderHandle(payload(), 'tok');
+    await ensureImageHeaderHandle(payload(), 'tok', 'acct-1');
 
     const init = (fetchSpy.mock.calls[0] as unknown[])[1] as RequestInit;
     expect(init).toMatchObject({ redirect: 'manual' });
