@@ -392,4 +392,38 @@ describe("audio-outbox-sync worker", () => {
     expect(res3.job?.status).toBe("sent");
     expect(res3.job?.wamid).toBe("wamid.retry");
   });
+
+  it("DEM-018: uploads via R2 presign on every platform (never chat-media), even off iPhone Safari PWA", async () => {
+    mocks.isIPhoneSafariPwa.mockReturnValue(false);
+    await persistAudioToOutbox({
+      id: "job-r2-always-1",
+      accountId: "acct-1",
+      userId: "user-1",
+      conversationId: "conv-1",
+      arrayBuffer: makeAudioBuffer(12),
+      mimeType: "audio/ogg",
+      durationMs: 1800,
+      sendAuthorized: true,
+    });
+
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(
+        JSON.stringify({ message_id: "db-r2-1", whatsapp_message_id: "wamid.r2" }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+    globalThis.fetch = fetchMock;
+
+    const res = await processOutboxAudioJob("job-r2-always-1");
+
+    expect(res.ok).toBe(true);
+    expect(mocks.presignAndUpload).toHaveBeenCalledTimes(1);
+    expect(mocks.presignAndUpload).toHaveBeenCalledWith(
+      "chat-attachment",
+      "audio",
+      expect.anything(),
+      expect.objectContaining({ preferSameOriginProxy: true }),
+    );
+    expect(mocks.uploadAccountMedia).not.toHaveBeenCalled();
+  });
 });

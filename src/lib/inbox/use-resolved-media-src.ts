@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { isR2MediaKey } from "@/lib/storage/media-url-kind";
+import { isLegacyChatMediaUrl } from "@/lib/storage/legacy-chat-media";
 
 /**
  * Resolves a message's `media_url` to something an `<img>`/lightbox can
@@ -10,9 +11,14 @@ import { isR2MediaKey } from "@/lib/storage/media-url-kind";
  *    stored in an in-memory LRU cache of `blob:` URLs so switching
  *    conversations never re-downloads media from Meta. Oldest entries are
  *    safely revoked with `URL.revokeObjectURL` when capacity is reached.
- *  - A plain `https://` value (legacy Supabase URL, a pasted external
- *    link, or our own `/api/media/public/{key}` permanent link) is
- *    already fetchable and passes through as-is synchronously.
+ *  - A legacy `chat-media` public URL (DEM-018 — strict allowlist in
+ *    legacy-chat-media.ts) is NOT passed through: the bucket is
+ *    private, so it resolves via POST /api/media/resolve into a
+ *    short-lived (10 min) signed URL, kept only in memory — never
+ *    persisted to localStorage.
+ *  - Any other plain `https://` value (another Supabase bucket, a
+ *    pasted external link, or our own `/api/media/public/{key}`
+ *    permanent link) is already fetchable and passes through as-is.
  *  - A bare R2 key (private media) has no stable URL at all — it's
  *    resolved via POST /api/media/resolve into a signed URL.
  *    Resolved values are cached in a module-level map (shared across
@@ -44,6 +50,10 @@ export function loadPersistedResolutions(): void {
     const entries = JSON.parse(raw) as Record<string, CachedResolution>;
     const now = Date.now();
     for (const [key, item] of Object.entries(entries)) {
+      // Defense in depth (DEM-018): a legacy chat-media resolution is
+      // a 10-minute signed URL — it must never be restored from (or
+      // written to) persistent storage, even if an older entry exists.
+      if (isLegacyChatMediaUrl(key)) continue;
       if (
         item &&
         typeof item.url === "string" &&
@@ -73,6 +83,10 @@ export function savePersistedResolutions(): void {
       const toPersist: Record<string, CachedResolution> = {};
       let count = 0;
       for (const [key, item] of resolveCache.entries()) {
+        // DEM-018: legacy chat-media signed URLs (10 min TTL) stay
+        // memory-only — persisting them would outlive their validity
+        // and widen the exposure window on shared devices.
+        if (isLegacyChatMediaUrl(key)) continue;
         if (item.expiresAt - EXPIRY_BUFFER_MS > now) {
           toPersist[key] = item;
           count++;
@@ -280,7 +294,7 @@ export function getCachedMediaSrc(url: string | undefined): string | null {
     return localBlob;
   }
 
-  if (isR2MediaKey(url)) {
+  if (isR2MediaKey(url) || isLegacyChatMediaUrl(url)) {
     const cached = resolveCache.get(url);
     if (cached && cached.expiresAt - EXPIRY_BUFFER_MS > Date.now()) {
       return cached.url;
@@ -293,7 +307,9 @@ export function getCachedMediaSrc(url: string | undefined): string | null {
   return url;
 }
 
-/** Pre-seeds resolution cache with a known signed or public URL (e.g. upon upload confirm). */
+/** Pre-seeds resolution cache with a known signed or public URL (e.g. upon upload confirm).
+ *  Legacy chat-media keys seeded here are cached in memory only —
+ *  savePersistedResolutions skips them (DEM-018). */
 export function seedMediaResolution(key: string, url: string, expiresAt?: number): void {
   resolveCache.set(key, {
     url,
@@ -304,7 +320,8 @@ export function seedMediaResolution(key: string, url: string, expiresAt?: number
 
 const inFlightResolutions = new Map<string, Promise<string>>();
 
-/** Resolves a single private R2 key through the batched queue. */
+/** Resolves a single private R2 key — or a legacy chat-media URL
+ *  (DEM-018), which rides the same batched queue — through it. */
 export async function resolvePrivateKey(key: string): Promise<string> {
   const cached = resolveCache.get(key);
   if (cached && cached.expiresAt - EXPIRY_BUFFER_MS > Date.now()) {
@@ -346,7 +363,7 @@ export async function resolveMediaKeys(keys: string[]): Promise<Map<string, stri
     const cached = getCachedMediaSrc(k);
     if (cached) {
       result.set(k, cached);
-    } else if (isR2MediaKey(k)) {
+    } else if (isR2MediaKey(k) || isLegacyChatMediaUrl(k)) {
       neededR2.push(k);
     } else if (k.startsWith("/api/whatsapp/media/")) {
       neededProxy.push(k);
@@ -398,7 +415,9 @@ export async function resolveMediaKeys(keys: string[]): Promise<Map<string, stri
 
 /** Fire-and-forget prefetch of uncached R2 keys to warm cache before scrolling/clicking. */
 export function prefetchMediaKeys(keys: string[]): void {
-  const uncached = keys.filter((k) => isR2MediaKey(k) && !getCachedMediaSrc(k));
+  const uncached = keys.filter(
+    (k) => (isR2MediaKey(k) || isLegacyChatMediaUrl(k)) && !getCachedMediaSrc(k),
+  );
   if (uncached.length === 0) return;
   void resolveMediaKeys(uncached);
 }
@@ -445,7 +464,7 @@ export function useResolvedMediaSrc(url: string | undefined) {
       } finally {
         setLoading(false);
       }
-    } else if (isR2MediaKey(url)) {
+    } else if (isR2MediaKey(url) || isLegacyChatMediaUrl(url)) {
       try {
         const resolved = await resolvePrivateKey(url);
         setSrc(resolved);
@@ -494,14 +513,20 @@ export function useResolvedMediaSrcs(urls: (string | undefined)[]): {
       return (
         asyncResolved.get(u) ??
         getCachedMediaSrc(u) ??
-        (isR2MediaKey(u) || u.startsWith("/api/whatsapp/media/") ? "" : u)
+        (isR2MediaKey(u) || isLegacyChatMediaUrl(u) || u.startsWith("/api/whatsapp/media/")
+          ? ""
+          : u)
       );
     });
   }, [urls, asyncResolved]);
 
   const missingKeys = useMemo(() => {
     return urls.filter(
-      (u): u is string => !!u && isR2MediaKey(u) && !getCachedMediaSrc(u) && !asyncResolved.has(u),
+      (u): u is string =>
+        !!u &&
+        (isR2MediaKey(u) || isLegacyChatMediaUrl(u)) &&
+        !getCachedMediaSrc(u) &&
+        !asyncResolved.has(u),
     );
   }, [urls, asyncResolved]);
 

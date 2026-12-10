@@ -645,7 +645,7 @@ export async function sendMessageToConversation(
   // passes through unchanged. `messages.media_url` keeps storing the
   // original (unresolved) value — only what's sent to Meta changes.
   const resolvedMediaUrl =
-    isMediaKind && mediaUrl ? await resolveMediaUrlForSend(mediaUrl) : mediaUrl;
+    isMediaKind && mediaUrl ? await resolveMediaUrlForSend(mediaUrl, { accountId }) : mediaUrl;
 
   const attempt = async (phone: string): Promise<string> => {
     if (messageType === 'template') {

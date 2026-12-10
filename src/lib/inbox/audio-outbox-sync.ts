@@ -31,9 +31,11 @@ import {
   classifyUploadErrorCategory,
   updateAudioDiagnosticSession,
 } from "./audio-telemetry";
-import { isIPhoneSafariPwa } from "./audio-upload-target";
 import { retryAsync, withTimeout } from "@/lib/net/with-timeout";
-import { uploadAccountMedia, deleteAccountMedia, CHAT_MEDIA_BUCKET } from "@/lib/storage/upload-media";
+// DEM-018: new voice-note uploads always go to R2; uploadAccountMedia
+// (chat-media) is gone from this path. deleteAccountMedia/CHAT_MEDIA_BUCKET
+// remain only to GC objects uploaded by pre-DEM-018 builds.
+import { deleteAccountMedia, CHAT_MEDIA_BUCKET } from "@/lib/storage/upload-media";
 import { presignAndUpload, deleteR2Media } from "@/lib/storage/upload-media-r2";
 
 const UPLOAD_TIMEOUT_MS = 25_000;
@@ -96,7 +98,6 @@ async function ensureOutboxUploaded(
   if (uploadingJob) cb?.onJobUpdate?.(uploadingJob);
 
   const file = buildUploadAudioFile(entry.blob);
-  const useR2 = isIPhoneSafariPwa();
   const uploadStartedAt = Date.now();
   let uploadAttempts = 0;
 
@@ -104,11 +105,9 @@ async function ensureOutboxUploaded(
     const result = await retryAsync(
       (attempt) => {
         uploadAttempts = attempt + 1;
-        const upload = useR2
-          ? presignAndUpload("chat-attachment", "audio", file, {
-              preferSameOriginProxy: true,
-            }).then((r) => ({ publicUrl: r.key, path: r.key }))
-          : uploadAccountMedia(CHAT_MEDIA_BUCKET, file);
+        const upload = presignAndUpload("chat-attachment", "audio", file, {
+          preferSameOriginProxy: true,
+        }).then((r) => ({ publicUrl: r.key, path: r.key }));
         return withTimeout(upload, UPLOAD_TIMEOUT_MS, "voice-note upload");
       },
       {
@@ -123,7 +122,7 @@ async function ensureOutboxUploaded(
       stage: "uploaded",
       uploadResult: {
         ok: true,
-        provider: useR2 ? "r2" : "supabase",
+        provider: "r2",
         latencyMs: Date.now() - uploadStartedAt,
         attempts: uploadAttempts,
       },
@@ -133,7 +132,7 @@ async function ensureOutboxUploaded(
       status: "uploaded",
       mediaUrl: result.publicUrl,
       r2Key: result.path,
-      storageProvider: useR2 ? "r2" : "supabase",
+      storageProvider: "r2",
     });
     if (uploaded) {
       cb?.onMediaUrl?.(uploaded, result.publicUrl);
@@ -145,7 +144,7 @@ async function ensureOutboxUploaded(
       status: "uploaded",
       mediaUrl: result.publicUrl,
       r2Key: result.path,
-      storageProvider: useR2 ? "r2" : "supabase",
+      storageProvider: "r2",
     };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -154,7 +153,7 @@ async function ensureOutboxUploaded(
       stage: "upload_failed",
       uploadResult: {
         ok: false,
-        provider: useR2 ? "r2" : "supabase",
+        provider: "r2",
         latencyMs: Date.now() - uploadStartedAt,
         attempts: uploadAttempts,
         error: msg,

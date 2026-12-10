@@ -13,6 +13,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 // ---------------------------------------------------------------------------
 
 process.env.NEXT_PUBLIC_SITE_URL = 'https://crmronaldomeira.com'
+process.env.NEXT_PUBLIC_SUPABASE_URL = 'https://supabase.ronaldomeira.com.br'
 process.env.R2_ACCOUNT_ID = 'acct'
 process.env.R2_ACCESS_KEY_ID = 'key'
 process.env.R2_SECRET_ACCESS_KEY = 'secret'
@@ -20,6 +21,14 @@ process.env.R2_BUCKET = 'wacrm-media'
 process.env.R2_ENDPOINT = 'https://acct.r2.cloudflarestorage.com'
 
 let publicRow: { object_key: string } | null = null
+
+type LegacySignResult = { data: { signedUrl: string } | null; error: { message: string } | null }
+const legacySign = vi.hoisted(() =>
+  vi.fn(async (path: string, ttl: number): Promise<LegacySignResult> => ({
+    data: { signedUrl: `https://signed.example/legacy/${path}?ttl=${ttl}` },
+    error: null,
+  })),
+)
 
 vi.mock('@/lib/storage/admin-client', () => ({
   supabaseAdmin: () => ({
@@ -31,6 +40,7 @@ vi.mock('@/lib/storage/admin-client', () => ({
       b.maybeSingle = vi.fn(async () => ({ data: publicRow, error: null }))
       return b
     },
+    storage: { from: vi.fn(() => ({ createSignedUrl: legacySign })) },
   }),
 }))
 
@@ -46,6 +56,10 @@ describe('resolveMediaUrlForSend', () => {
   beforeEach(() => {
     publicRow = null
     vi.clearAllMocks()
+    legacySign.mockResolvedValue({
+      data: { signedUrl: 'https://signed.example/legacy/default?ttl=600' },
+      error: null,
+    })
   })
 
   afterEach(() => {
@@ -80,6 +94,52 @@ describe('resolveMediaUrlForSend', () => {
     const key = 'acct-A/document/2026/09/contrato.pdf'
     const resolved = await resolveMediaUrlForSend(key)
     expect(resolved).toBe(`https://fake-r2-endpoint.example/signed/${key}`)
+  })
+
+  // --- DEM-018: legacy chat-media signing (fail-closed) ---
+
+  const ACCT = '11111111-2222-3333-4444-555555555555'
+  const legacySelfHosted = `https://supabase.ronaldomeira.com.br/storage/v1/object/public/chat-media/account-${ACCT}/2026/01/voice.ogg`
+  const legacyHosted = `https://advgpexabtbvkvpqxqjl.supabase.co/storage/v1/object/public/chat-media/account-${ACCT}/2026/01/photo.jpg`
+
+  it('DEM-018: signs a legacy chat-media URL for the owning account (self-hosted origin)', async () => {
+    legacySign.mockResolvedValue({
+      data: { signedUrl: 'https://signed.example/legacy/voice.ogg?ttl=600' },
+      error: null,
+    })
+
+    await expect(resolveMediaUrlForSend(legacySelfHosted, { accountId: ACCT })).resolves.toBe(
+      'https://signed.example/legacy/voice.ogg?ttl=600',
+    )
+    expect(legacySign).toHaveBeenCalledWith(`account-${ACCT}/2026/01/voice.ogg`, 600)
+  })
+
+  it('DEM-018: signs a legacy chat-media URL from the legacy hosted origin for the owning account', async () => {
+    await expect(resolveMediaUrlForSend(legacyHosted, { accountId: ACCT })).resolves.toContain(
+      'https://signed.example/legacy/',
+    )
+    expect(legacySign).toHaveBeenCalledWith(`account-${ACCT}/2026/01/photo.jpg`, 600)
+  })
+
+  it('DEM-018: fails closed when accountId is missing for a legacy URL', async () => {
+    await expect(resolveMediaUrlForSend(legacySelfHosted)).rejects.toThrow(/accountId is required/)
+    await expect(resolveMediaUrlForSend(legacyHosted, {})).rejects.toThrow(/accountId is required/)
+    expect(legacySign).not.toHaveBeenCalled()
+  })
+
+  it('DEM-018: refuses to sign a legacy URL belonging to another account', async () => {
+    await expect(
+      resolveMediaUrlForSend(legacySelfHosted, { accountId: '99999999-8888-7777-6666-555555555555' }),
+    ).rejects.toThrow(/different account/)
+    expect(legacySign).not.toHaveBeenCalled()
+  })
+
+  it('DEM-018: a malformed legacy URL on an allowlisted origin throws instead of passing through', async () => {
+    const malformed = `https://advgpexabtbvkvpqxqjl.supabase.co/storage/v1/object/public/chat-media/account-${ACCT}/%2e%2e/secret.jpg`
+    await expect(resolveMediaUrlForSend(malformed, { accountId: ACCT })).rejects.toThrow(
+      /Malformed legacy chat-media/,
+    )
+    expect(legacySign).not.toHaveBeenCalled()
   })
 
   it('passes the Meta inbound proxy path through unchanged (defensive — never actually reached in practice)', async () => {

@@ -3,6 +3,7 @@
 import type { ReactNode } from "react";
 import { FileText } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { useResolvedMediaSrc } from "@/lib/inbox/use-resolved-media-src";
 
 interface DocumentPreviewCardProps {
   url: string;
@@ -71,6 +72,12 @@ export function DocumentPreviewCard({
   baixarLabel,
   pagesLabel,
 }: DocumentPreviewCardProps) {
+  // DEM-018: document_thumbnail_url is a legacy chat-media public URL
+  // for historical messages — resolve it through the same signed-URL
+  // path as chat media (plain https URLs pass through synchronously,
+  // so non-legacy thumbnails render exactly as before).
+  const { src: resolvedThumbnailUrl } = useResolvedMediaSrc(thumbnailUrl ?? undefined);
+
   const metaParts = [pagesLabel, "PDF", fileSize ? formatFileSize(fileSize) : null].filter(
     Boolean,
   );
@@ -89,12 +96,14 @@ export function DocumentPreviewCard({
             isAgent ? "bg-primary-foreground/10" : "bg-muted",
           )}
         >
-          {/* eslint-disable-next-line @next/next/no-img-element */}
-          <img
-            src={thumbnailUrl}
-            alt=""
-            className="h-full w-full object-cover object-top contrast-[1.05] saturate-[1.12] brightness-[1.02]"
-          />
+          {resolvedThumbnailUrl && (
+            /* eslint-disable-next-line @next/next/no-img-element */
+            <img
+              src={resolvedThumbnailUrl}
+              alt=""
+              className="h-full w-full object-cover object-top contrast-[1.05] saturate-[1.12] brightness-[1.02]"
+            />
+          )}
         </div>
       )}
       <div

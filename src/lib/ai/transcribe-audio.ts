@@ -187,7 +187,7 @@ export async function transcribeAgentAudioMessage(
   messageId: string,
   mediaUrl: string,
 ): Promise<string | null> {
-  const fetchableUrl = await resolveMediaUrlForSend(mediaUrl)
+  const fetchableUrl = await resolveMediaUrlForSend(mediaUrl, { accountId })
   const res = await fetch(fetchableUrl)
   if (!res.ok) {
     throw new AiError(`Failed to download agent voice note (HTTP ${res.status}).`, {

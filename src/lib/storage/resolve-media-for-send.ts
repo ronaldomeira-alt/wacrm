@@ -4,6 +4,7 @@ import { getR2Bucket, getR2Client, isR2MediaKey } from "./r2-client";
 import { publicMediaUrlPrefix } from "./media-purpose";
 import { supabaseAdmin } from "./admin-client";
 import { normalizeMediaObjectInR2 } from "@/lib/media/server-media-normalization";
+import { hasLegacyChatMediaPrefix, parseLegacyChatMediaUrl } from "./legacy-chat-media";
 
 /**
  * How long a signed URL minted for an outbound fetch stays valid.
@@ -50,8 +51,14 @@ async function resolvePublicKeyToSignedUrl(key: string): Promise<string> {
  *    URL 3xx-bouncing to an internal address — if this function
  *    instead just returned our own public-media URL unchanged, that
  *    fetch would see the route's 302 and fail the send.
- *  - any other `https://...` — a legacy Supabase URL, or a pasted
- *    external link — already fetchable, returned as-is.
+ *  - a legacy `chat-media` public URL (DEM-018 — strict allowlist in
+ *    legacy-chat-media.ts) — the bucket is private, so the URL is
+ *    re-signed against the local Supabase with service_role. This is
+ *    fail-closed: the caller MUST pass its `accountId`, it must match
+ *    the account embedded in the path, and a malformed legacy URL on
+ *    an allowlisted origin throws instead of passing through raw.
+ *  - any other `https://...` — another Supabase bucket's URL, or a
+ *    pasted external link — already fetchable, returned as-is.
  *  - `/api/whatsapp/media/...` — the Meta inbound proxy path, needs our
  *    own session auth and is never actually fetchable by an outside
  *    party. Callers should never pass this in for an outbound send —
@@ -61,7 +68,10 @@ async function resolvePublicKeyToSignedUrl(key: string): Promise<string> {
  *  - anything else — a bare R2 key — is private media, signed into a
  *    short-TTL GET URL.
  */
-export async function resolveMediaUrlForSend(mediaUrl: string): Promise<string> {
+export async function resolveMediaUrlForSend(
+  mediaUrl: string,
+  options?: { accountId?: string },
+): Promise<string> {
   let publicPrefix: string | null = null;
   try {
     publicPrefix = publicMediaUrlPrefix();
@@ -70,6 +80,42 @@ export async function resolveMediaUrlForSend(mediaUrl: string): Promise<string> 
   }
   if (publicPrefix && mediaUrl.startsWith(publicPrefix)) {
     return resolvePublicKeyToSignedUrl(mediaUrl.slice(publicPrefix.length));
+  }
+
+  // Legacy chat-media (DEM-018): the bucket is private, so a stored
+  // public URL is only fetchable again after re-signing — and signing
+  // with service_role is exactly where a cross-tenant IDOR would
+  // happen without the account check. Fail closed: no accountId, or
+  // an accountId that doesn't match the path, throws. A value that
+  // claims the legacy prefix on an allowlisted origin but doesn't
+  // parse strictly also throws, rather than leaking through as a
+  // generic external URL that breaks (or worse, is fetched raw).
+  const parsedLegacy = parseLegacyChatMediaUrl(mediaUrl);
+  if (parsedLegacy) {
+    if (!options?.accountId) {
+      throw new Error(
+        "accountId is required to sign a legacy chat-media URL for send (fail-closed, DEM-018).",
+      );
+    }
+    if (parsedLegacy.accountId !== options.accountId) {
+      throw new Error(
+        "Legacy chat-media URL belongs to a different account; refusing to sign it for send (DEM-018).",
+      );
+    }
+    const { data, error } = await supabaseAdmin()
+      .storage.from("chat-media")
+      .createSignedUrl(parsedLegacy.storagePath, SEND_TIME_URL_TTL_SECONDS);
+    if (error || !data?.signedUrl) {
+      throw new Error(
+        `Failed to sign legacy chat-media URL for send: ${error?.message ?? "unknown storage error"}`,
+      );
+    }
+    return data.signedUrl;
+  }
+  if (hasLegacyChatMediaPrefix(mediaUrl)) {
+    throw new Error(
+      "Malformed legacy chat-media URL; refusing to pass it through unresolved (DEM-018).",
+    );
   }
 
   if (!isR2MediaKey(mediaUrl)) {

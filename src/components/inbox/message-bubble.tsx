@@ -694,8 +694,10 @@ function MediaVideo({
  * Resolves `url` (may now be a bare R2 key for private chat media)
  * before handing it to `DocumentPreviewCard` or the plain-filename-pill
  * fallback — both stay purely presentational, URL-shape-agnostic.
- * `thumbnailUrl` (document_thumbnail_url) is never resolved here: PDF
- * thumbnails always stay on Supabase Storage, already a plain public URL.
+ * `thumbnailUrl` (document_thumbnail_url) is resolved inside
+ * DocumentPreviewCard itself (DEM-018): historical thumbnails are
+ * legacy chat-media public URLs and resolve to short-lived signed
+ * URLs exactly like chat media; plain URLs pass through unchanged.
  */
 function DocumentContent({
   url,
