@@ -21,9 +21,11 @@ vi.mock('@/lib/match/service', () => ({
 }));
 
 import {
+  SHARED_INVENTORY_ACCOUNT_ID,
   inventoryRowToProjectionRow,
   reconcileInventoryWithProjections,
   resetInventoryReconcileWatermark,
+  resolveInventoryAccountId,
   validateReconcilePropertyId,
 } from './inventory-reconciler';
 import { ensurePropertyUuid } from '../tunnel/auth';
@@ -39,11 +41,18 @@ interface Seed {
   lead_property_matches?: Row[];
 }
 
+interface DbOptions {
+  /** Simula erro retornado pelo banco em SELECTs da tabela (invErr/projErr). */
+  failSelects?: Record<string, Error | null>;
+  /** Simula exceção lançada pelo transporte em SELECTs da tabela. */
+  throwSelects?: Record<string, Error | null>;
+}
+
 /**
  * Banco em memória mínimo para o reconciliador e a rota do túnel, com contadores
  * de quantas consultas e linhas cada tabela devolveu (prova de escopo cirúrgico).
  */
-function createDb(seed: Seed = {}) {
+function createDb(seed: Seed = {}, options: DbOptions = {}) {
   const tables: Record<string, Row[]> = {
     contacts: (seed.contacts || []).map((r) => structuredClone(r)),
     inventory_properties: (seed.inventory_properties || []).map((r) => structuredClone(r)),
@@ -67,6 +76,14 @@ function createDb(seed: Seed = {}) {
     const execute = async () => {
       const rows = tables[table] || [];
       const matches = (row: Row) => filters.every((filter) => filter(row));
+
+      if (mode === 'select' && options.throwSelects?.[table]) {
+        throw options.throwSelects[table];
+      }
+      if (mode === 'select' && options.failSelects?.[table]) {
+        stats.selects[table] = (stats.selects[table] || 0) + 1;
+        return { data: null, error: options.failSelects[table] };
+      }
 
       if (mode === 'select') {
         const out = rows.filter(matches).map((row) => ({ ...row }));
@@ -177,7 +194,10 @@ function createDb(seed: Seed = {}) {
 }
 
 const accountId = 'f8d2ae51-e393-4a74-a432-ddab0610837e';
+// Dono real do catálogo compartilhado no Meus Imóveis (espelho de current_inventory_account_id()).
 const otherAccountId = '52716edc-399e-4d4c-9788-0d6b04c0031f';
+const thirdLinkedAccountId = '7f434d39-87d8-4d16-8262-e3006908d1c5';
+const foreignAccountId = '11111111-1111-4111-8111-1111111111aa';
 const rawId = 'dev-alpha-001';
 const uuid = ensurePropertyUuid(rawId);
 const betaRawId = 'dev-beta-002';
@@ -186,7 +206,8 @@ const recent = new Date(Date.now() - 60 * 60 * 1000).toISOString();
 
 function invRow(propertyId: string, data: Row, extra: Row = {}): Row {
   return {
-    account_id: accountId,
+    // As linhas de inventário pertencem ao catálogo compartilhado (produção: 52716edc...).
+    account_id: otherAccountId,
     property_id: propertyId,
     updated_at: recent,
     property_data: {
@@ -377,12 +398,12 @@ describe('Equivalência 1:1 — full-sweep vs. reconciliação cirúrgica', () =
     expect(surgicalStats.deactivatedOrphans).toBe(1);
   });
 
-  it('mais de uma linha para o mesmo id: escolhe a do accountId autenticado', async () => {
-    const otherAccountInv = invRow(rawId, { title: 'Alpha de outra conta', price: 111111 }, {
-      account_id: otherAccountId,
+  it('R1: mesma chave em outra conta não vaza; só a linha do catálogo compartilhado é lida', async () => {
+    const foreignInv = invRow(rawId, { title: 'Alpha de outra conta', price: 111111 }, {
+      account_id: foreignAccountId,
     });
     const db = createDb(
-      baseSeed({ inventory_properties: [otherAccountInv, structuredClone(alphaInv)] })
+      baseSeed({ inventory_properties: [foreignInv, structuredClone(alphaInv)] })
     );
 
     const stats = await reconcileInventoryWithProjections(db.db, accountId, {
@@ -391,9 +412,56 @@ describe('Equivalência 1:1 — full-sweep vs. reconciliação cirúrgica', () =
 
     const created = db.tables.property_match_projections.find((row) => row.property_id === uuid);
     expect(stats.upsertedProjections).toBe(1);
+    expect(stats.inventoryRowsRead).toBe(1);
     expect(created?.title).toBe('Alpha');
     expect(created?.price_min).toBe(500000);
-    expect(db.tables.property_match_projections.some((row) => row.account_id === otherAccountId)).toBe(false);
+    expect(db.stats.eqCalls).toContainEqual({
+      table: 'inventory_properties',
+      column: 'account_id',
+      value: otherAccountId,
+    });
+    expect(db.tables.property_match_projections.some((row) => row.account_id === foreignAccountId)).toBe(false);
+  });
+
+  it('R1: conta não vinculada resolve para o próprio accountId e não acessa o catálogo compartilhado', async () => {
+    expect(resolveInventoryAccountId(accountId)).toBe(SHARED_INVENTORY_ACCOUNT_ID);
+    expect(resolveInventoryAccountId(thirdLinkedAccountId)).toBe(SHARED_INVENTORY_ACCOUNT_ID);
+    expect(resolveInventoryAccountId(foreignAccountId)).toBe(foreignAccountId);
+
+    const db = createDb(baseSeed());
+    const stats = await reconcileInventoryWithProjections(db.db, foreignAccountId, {
+      rawPropertyId: rawId,
+    });
+
+    expect(stats.inventoryRowsRead).toBe(0);
+    expect(stats.upsertedProjections).toBe(0);
+    expect(db.stats.eqCalls).toContainEqual({
+      table: 'inventory_properties',
+      column: 'account_id',
+      value: foreignAccountId,
+    });
+    expect(db.tables.property_match_projections.some((row) => row.account_id === foreignAccountId)).toBe(false);
+    // Nenhum dado do catálogo compartilhado chega a virar projeção da conta estranha.
+    expect(db.tables.property_match_projections.some((row) => row.title === 'Alpha')).toBe(false);
+  });
+
+  it('R1: conta vinculada (7f434d39...) lê o catálogo compartilhado normalmente', async () => {
+    const db = createDb(baseSeed());
+    const stats = await reconcileInventoryWithProjections(db.db, thirdLinkedAccountId, {
+      rawPropertyId: rawId,
+    });
+
+    const created = db.tables.property_match_projections.find(
+      (row) => row.account_id === thirdLinkedAccountId && row.property_id === uuid
+    );
+    expect(stats.inventoryRowsRead).toBe(1);
+    expect(stats.upsertedProjections).toBe(1);
+    expect(created?.title).toBe('Alpha');
+    expect(db.stats.eqCalls).toContainEqual({
+      table: 'inventory_properties',
+      column: 'account_id',
+      value: otherAccountId,
+    });
   });
 
   it('modo cirúrgico não consome nem grava o cooldown global (R3)', async () => {
@@ -410,6 +478,116 @@ describe('Equivalência 1:1 — full-sweep vs. reconciliação cirúrgica', () =
     // E o cooldown global continua valendo para o full-sweep logo em seguida.
     const blocked = await reconcileInventoryWithProjections(db, accountId, {});
     expect(blocked.executed).toBe(false);
+  });
+});
+
+describe('R4 — guarda de UUID canônico contra desativação acidental', () => {
+  const canonicalId = '22222222-2222-4222-8222-2222222222bb';
+  const activeCanonicalProjection = () => ({
+    ...projectionFor(alphaInv),
+    property_id: canonicalId,
+    status: 'ativo',
+  });
+
+  it('UUID canônico sem linha de inventário e sem tombstone preserva a projeção ativa', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const db = createDb(
+      baseSeed({
+        inventory_properties: [],
+        property_match_projections: [activeCanonicalProjection()],
+      })
+    );
+
+    const stats = await reconcileInventoryWithProjections(db.db, accountId, {
+      rawPropertyId: canonicalId,
+    });
+
+    const projection = db.tables.property_match_projections.find((row) => row.property_id === canonicalId);
+    expect(projection?.status).toBe('ativo');
+    expect(stats.deactivatedOrphans).toBe(0);
+    expect(stats.skippedReason).toBe('canonical_uuid_without_inventory_row');
+    expect(warn).toHaveBeenCalled();
+    warn.mockRestore();
+  });
+
+  it('UUID canônico com tombstone explícito desativa normalmente', async () => {
+    const db = createDb(
+      baseSeed({
+        inventory_properties: [],
+        property_match_projections: [activeCanonicalProjection()],
+        deleted_match_properties: [{ account_id: accountId, property_id: canonicalId }],
+      })
+    );
+
+    const stats = await reconcileInventoryWithProjections(db.db, accountId, {
+      rawPropertyId: canonicalId,
+    });
+
+    const projection = db.tables.property_match_projections.find((row) => row.property_id === canonicalId);
+    expect(projection?.status).toBe('inativo');
+    expect(stats.deactivatedOrphans).toBe(1);
+    expect(stats.skippedReason).toBeUndefined();
+  });
+
+  it('chave crua ausente do inventário continua desativando a projeção', async () => {
+    const db = createDb(
+      baseSeed({
+        inventory_properties: [],
+        property_match_projections: [projectionFor(alphaInv)],
+      })
+    );
+
+    const stats = await reconcileInventoryWithProjections(db.db, accountId, {
+      rawPropertyId: rawId,
+    });
+
+    const projection = db.tables.property_match_projections.find((row) => row.property_id === uuid);
+    expect(projection?.status).toBe('inativo');
+    expect(stats.deactivatedOrphans).toBe(1);
+    expect(stats.skippedReason).toBeUndefined();
+  });
+});
+
+describe('R6 — dedup curto em memória', () => {
+  it('primeira executa, segunda é deduplicada sem leituras, outro id e após a janela executam', async () => {
+    const db = createDb(baseSeed({ property_match_projections: [] }));
+    const spy = vi.spyOn(Date, 'now').mockReturnValue(1_000_000);
+
+    const first = await reconcileInventoryWithProjections(db.db, accountId, { rawPropertyId: rawId });
+    expect(first.executed).toBe(true);
+    const selectsAfterFirst = db.stats.selects.inventory_properties;
+
+    const duplicate = await reconcileInventoryWithProjections(db.db, accountId, { rawPropertyId: rawId });
+    expect(duplicate.executed).toBe(false);
+    expect(duplicate.deduplicated).toBe(true);
+    expect(db.stats.selects.inventory_properties).toBe(selectsAfterFirst);
+
+    const otherProperty = await reconcileInventoryWithProjections(db.db, accountId, {
+      rawPropertyId: betaRawId,
+    });
+    expect(otherProperty.executed).toBe(true);
+
+    spy.mockReturnValue(1_000_000 + 1500);
+    const afterWindow = await reconcileInventoryWithProjections(db.db, accountId, { rawPropertyId: rawId });
+    expect(afterWindow.executed).toBe(true);
+    expect(afterWindow.deduplicated).toBeUndefined();
+    spy.mockRestore();
+  });
+});
+
+describe('R7 — falhas por tabela não derrubam a reconciliação', () => {
+  it('erro em deleted_match_properties é tratado como ausência de tombstone', async () => {
+    const db = createDb(baseSeed({ property_match_projections: [] }), {
+      throwSelects: { deleted_match_properties: new Error('tombstone indisponível') },
+    });
+
+    const stats = await reconcileInventoryWithProjections(db.db, accountId, {
+      rawPropertyId: rawId,
+    });
+
+    expect(stats.partial).toBeUndefined();
+    expect(stats.upsertedProjections).toBe(1);
+    expect(stats.inventoryRowsRead).toBe(1);
   });
 });
 
@@ -499,6 +677,11 @@ describe('Rota do túnel — validação estrita e autenticação (R1/R4)', () =
       value: rawId,
     });
     expect(stats.eqCalls).toContainEqual({
+      table: 'inventory_properties',
+      column: 'account_id',
+      value: otherAccountId,
+    });
+    expect(stats.eqCalls).toContainEqual({
       table: 'property_match_projections',
       column: 'account_id',
       value: accountId,
@@ -509,6 +692,55 @@ describe('Rota do túnel — validação estrita e autenticação (R1/R4)', () =
       value: uuid,
     });
     expect(tables.property_match_projections.some((row) => row.property_id === uuid)).toBe(true);
+  });
+
+  it('R3: erro no inventário responde 503 sem vazar erro e retry imediato executa', async () => {
+    const failing = createDb(baseSeed(), {
+      failSelects: { inventory_properties: new Error('detalhe-interno-secreto') },
+    });
+    pushMocks.supabaseAdmin.mockReturnValue(failing.db);
+
+    const first = await postTunnelSyncRoute(
+      request({ trigger_reconcile: true, property_id: rawId })
+    );
+    const firstBody = await first.json();
+    const firstText = JSON.stringify(firstBody);
+
+    expect(first.status).toBe(503);
+    expect(firstBody.success).toBe(false);
+    expect(firstBody.action).toBe('reconcile_partial');
+    expect(firstBody.mode).toBe('property');
+    expect(firstBody.reconcileStats.partial).toBe(true);
+    expect(firstText).not.toContain('detalhe-interno-secreto');
+    expect(firstText).not.toContain('property_data');
+
+    // Retry imediato: a falha parcial não pode ter entrado no dedup (R6).
+    const healthy = createDb(baseSeed());
+    pushMocks.supabaseAdmin.mockReturnValue(healthy.db);
+    const retry = await postTunnelSyncRoute(
+      request({ trigger_reconcile: true, property_id: rawId })
+    );
+    const retryBody = await retry.json();
+    expect(retry.status).toBe(200);
+    expect(retryBody.reconcileStats.executed).toBe(true);
+    expect(healthy.stats.selects.inventory_properties).toBe(1);
+  });
+
+  it('R3: erro nas projeções responde 503 com payload seguro', async () => {
+    const failing = createDb(baseSeed(), {
+      failSelects: { property_match_projections: new Error('proj-boom-secreto') },
+    });
+    pushMocks.supabaseAdmin.mockReturnValue(failing.db);
+
+    const response = await postTunnelSyncRoute(
+      request({ trigger_reconcile: true, property_id: rawId })
+    );
+    const body = await response.json();
+
+    expect(response.status).toBe(503);
+    expect(body.action).toBe('reconcile_partial');
+    expect(body.reconcileStats.partial).toBe(true);
+    expect(JSON.stringify(body)).not.toContain('proj-boom-secreto');
   });
 
   it('trigger_reconcile sem property_id mantém o full-sweep e respeita o cooldown', async () => {

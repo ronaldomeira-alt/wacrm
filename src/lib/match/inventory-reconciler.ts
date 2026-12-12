@@ -8,6 +8,65 @@ import type { DeliveryStatus, PropertyOperation } from './types';
 const lastReconcileByAccount = new Map<string, number>();
 const RECONCILE_COOLDOWN_MS = 20_000; // 20 segundos
 
+/** Catálogo compartilhado do Meus Imóveis (espelho de public.current_inventory_account_id()). */
+export const SHARED_INVENTORY_ACCOUNT_ID = '52716edc-399e-4d4c-9788-0d6b04c0031f';
+
+const DEFAULT_SHARED_CATALOG_ACCOUNTS: readonly string[] = [
+  'f8d2ae51-e393-4a74-a432-ddab0610837e',
+  SHARED_INVENTORY_ACCOUNT_ID,
+  '7f434d39-87d8-4d16-8262-e3006908d1c5',
+];
+
+/** Lista explícita de contas vinculadas ao catálogo compartilhado (env opcional sobrepõe). */
+function sharedCatalogAccounts(): readonly string[] {
+  const configured = String(process.env.INVENTORY_SHARED_ACCOUNT_IDS || '').trim();
+  if (configured) {
+    const ids = configured
+      .split(',')
+      .map((value) => value.trim().toLowerCase())
+      .filter(Boolean);
+    if (ids.length > 0) return ids;
+  }
+  return DEFAULT_SHARED_CATALOG_ACCOUNTS.map((value) => value.toLowerCase());
+}
+
+/**
+ * R1: resolve o account_id dono real do catálogo de inventário.
+ * Contas vinculadas leem o catálogo compartilhado; qualquer outra lê estritamente o próprio espaço.
+ */
+export function resolveInventoryAccountId(accountId: string): string {
+  const normalized = String(accountId || '').trim();
+  if (!normalized) return normalized;
+  const lowered = normalized.toLowerCase();
+  return sharedCatalogAccounts().includes(lowered) ? SHARED_INVENTORY_ACCOUNT_ID : normalized;
+}
+
+// R6: dedup curto por imóvel em memória, com teto de entradas (anti-DoS).
+const SURGICAL_DEDUP_WINDOW_MS = 1500;
+const SURGICAL_DEDUP_MAX_ENTRIES = 2000;
+const recentSurgicalRuns = new Map<string, number>();
+
+function pruneSurgicalDedup(now: number): void {
+  for (const [key, timestamp] of [...recentSurgicalRuns.entries()]) {
+    if (now - timestamp >= SURGICAL_DEDUP_WINDOW_MS) recentSurgicalRuns.delete(key);
+  }
+  while (recentSurgicalRuns.size > SURGICAL_DEDUP_MAX_ENTRIES) {
+    const oldest = recentSurgicalRuns.keys().next().value;
+    if (oldest === undefined) break;
+    recentSurgicalRuns.delete(oldest);
+  }
+}
+
+function wasRecentlyExecuted(key: string, now: number): boolean {
+  const timestamp = recentSurgicalRuns.get(key);
+  if (timestamp === undefined) return false;
+  if (now - timestamp >= SURGICAL_DEDUP_WINDOW_MS) {
+    recentSurgicalRuns.delete(key);
+    return false;
+  }
+  return true;
+}
+
 export interface InventoryPropertyRawRow {
   account_id?: string;
   property_id: string;
@@ -216,6 +275,10 @@ export interface ReconcileInventoryResult {
   executed: boolean;
   /** true quando o ciclo não completou (erro de leitura ou exceção) e o gate deve repetir. */
   partial?: boolean;
+  /** true quando outra chamada idêntica executou dentro da janela curta de dedup (R6). */
+  deduplicated?: boolean;
+  /** Motivo explícito quando uma desativação foi propositalmente ignorada (R4). */
+  skippedReason?: string;
   upsertedProjections: number;
   deactivatedOrphans: number;
   recalculatedProperties: number;
@@ -226,8 +289,56 @@ export interface ReconcileInventoryResult {
   projectionRowsRead?: number;
 }
 
+export interface ProjectionAction {
+  shouldUpsert: boolean;
+  shouldRecalculate: boolean;
+  /** Projeção pronta para upsert (com cover_url/public_url preservados), ou null. */
+  projection: ProjectionDbRow | null;
+}
+
+/**
+ * R5: decisão única de projeção usada pelo full-sweep e pelo modo cirúrgico.
+ * Preserva exatamente isMatchRelevantProjectionChange, a regra cosmética e a
+ * conservação de cover_url/public_url já existentes.
+ */
+export function evaluateProjectionAction(
+  existing: Record<string, unknown> | null,
+  candidate: ProjectionDbRow
+): ProjectionAction {
+  const isNew = !existing;
+  const isRelevantChange =
+    isNew ||
+    isMatchRelevantProjectionChange(
+      existing as Record<string, unknown>,
+      candidate as unknown as Record<string, unknown>
+    );
+  const isCosmeticChange =
+    !isNew &&
+    !isRelevantChange &&
+    (existing?.title !== candidate.title ||
+      ((existing?.cover_url as string | null) || null) !== (candidate.cover_url || null) ||
+      ((existing?.public_url as string | null) || null) !== (candidate.public_url || null));
+
+  const shouldUpsert = isNew || isRelevantChange || isCosmeticChange;
+  return {
+    shouldUpsert,
+    shouldRecalculate: isNew || isRelevantChange,
+    projection: shouldUpsert
+      ? {
+          ...candidate,
+          cover_url: candidate.cover_url || (existing?.cover_url as string) || null,
+          public_url: candidate.public_url || (existing?.public_url as string) || null,
+        }
+      : null,
+  };
+}
+
 /** Identificador aceito no modo cirúrgico: UUID, `dev-<hex>` e chaves externas legítimas. */
 const RECONCILE_PROPERTY_ID_RE = /^[A-Za-z0-9._:-]+$/;
+
+/** UUID canônico (mesmo formato de ensurePropertyUuid), usado pela guarda R4. */
+const CANONICAL_UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 /**
  * Valida estritamente `property_id` recebido do túnel (R1).
@@ -276,10 +387,12 @@ async function reconcileSingleInventoryProperty(
       };
     }
 
-    // 1. Apenas o imóvel alvo; sem filtro de conta aqui porque o id cru é compartilhado
-    //    pelo Meus Imóveis. A seleção multi-tenant acontece abaixo (R2.4).
+    // 1. R1/R2: apenas o imóvel alvo, já filtrado pelo dono real do catálogo
+    //    (conta compartilhada para as contas vinculadas; o próprio accountId para as demais).
+    const inventoryAccountId = resolveInventoryAccountId(accountId);
     const { data: invRows, error: invErr } = await invTable
       .select('property_id, account_id, property_data, updated_at')
+      .eq('account_id', inventoryAccountId)
       .eq('property_id', rawPropertyId);
 
     if (invErr) {
@@ -296,8 +409,11 @@ async function reconcileSingleInventoryProperty(
     }
 
     const inventoryRows = (invRows || []) as InventoryPropertyRawRow[];
+    // R1: sem fallback cego para outra conta. A PK (account_id, property_id) garante no máximo 1 linha.
     const invRow =
-      inventoryRows.find((row) => row.account_id === accountId) || inventoryRows[0] || null;
+      inventoryRows.find(
+        (row) => String(row.account_id || '').toLowerCase() === inventoryAccountId.toLowerCase()
+      ) || null;
     const candidate = invRow ? inventoryRowToProjectionRow(invRow, accountId) : null;
     const canonicalPropertyId = candidate?.property_id || ensurePropertyUuid(rawPropertyId);
 
@@ -338,7 +454,33 @@ async function reconcileSingleInventoryProperty(
     }
 
     const existing = (projRow || null) as Record<string, unknown> | null;
-    const removed = !candidate || tombstoneIds.includes(canonicalPropertyId);
+    const hasTombstone = tombstoneIds.includes(canonicalPropertyId);
+    const removed = !candidate || hasTombstone;
+
+    // R4: UUID canônico sem linha no inventário e sem tombstone não desativa projeção ativa
+    // (protege contra erro de contrato do integrador, que deve enviar a chave crua `dev-...`).
+    if (
+      !candidate &&
+      !hasTombstone &&
+      CANONICAL_UUID_RE.test(rawPropertyId) &&
+      inventoryRows.length === 0 &&
+      existing?.status === 'ativo'
+    ) {
+      console.warn(
+        '[reconcileInventory] UUID canônico sem linha no inventário; projeção ativa preservada',
+        { accountId, canonicalPropertyId }
+      );
+      return {
+        executed: true,
+        upsertedProjections,
+        deactivatedOrphans: 0,
+        recalculatedProperties,
+        archivedContactMatchesCleaned: 0,
+        skippedReason: 'canonical_uuid_without_inventory_row',
+        inventoryRowsRead: 0,
+        projectionRowsRead: 1,
+      };
+    }
 
     // 3. Removido/tombstone: desativa exclusivamente este imóvel, como o full-sweep faria.
     if (removed) {
@@ -370,37 +512,18 @@ async function reconcileSingleInventoryProperty(
       };
     }
 
-    // 4. Mesma decisão do full-sweep para o imóvel alvo.
-    const isNew = !existing;
+    // 4. R5: mesma decisão do full-sweep, via helper compartilhado.
     const projectionCandidate = candidate as ProjectionDbRow;
-    const isRelevantChange =
-      isNew ||
-      isMatchRelevantProjectionChange(
-        existing as Record<string, unknown>,
-        projectionCandidate as unknown as Record<string, unknown>
-      );
-    const isCosmeticChange =
-      !isNew &&
-      !isRelevantChange &&
-      (existing?.title !== projectionCandidate.title ||
-        ((existing?.cover_url as string | null) || null) !== (projectionCandidate.cover_url || null) ||
-        ((existing?.public_url as string | null) || null) !== (projectionCandidate.public_url || null));
+    const action = evaluateProjectionAction(existing, projectionCandidate);
 
-    if (isNew || isRelevantChange || isCosmeticChange) {
-      const { error: upsertErr } = await db.from('property_match_projections').upsert(
-        [
-          {
-            ...projectionCandidate,
-            cover_url: projectionCandidate.cover_url || (existing?.cover_url as string) || null,
-            public_url: projectionCandidate.public_url || (existing?.public_url as string) || null,
-          },
-        ],
-        { onConflict: 'account_id,property_id' }
-      );
+    if (action.projection) {
+      const { error: upsertErr } = await db
+        .from('property_match_projections')
+        .upsert([action.projection], { onConflict: 'account_id,property_id' });
       if (!upsertErr) upsertedProjections = 1;
     }
 
-    if (isNew || isRelevantChange) {
+    if (action.shouldRecalculate) {
       const invUpdatedMs = invRow?.updated_at ? new Date(invRow.updated_at).getTime() : 0;
       const isRecentUpdate =
         invUpdatedMs > 0 && Date.now() - invUpdatedMs <= 24 * 60 * 60 * 1000;
@@ -453,9 +576,35 @@ export async function reconcileInventoryWithProjections(
 ): Promise<ReconcileInventoryResult> {
   // R3: o modo cirúrgico executa imediatamente e NÃO grava o watermark global.
   if (options?.rawPropertyId) {
-    return reconcileSingleInventoryProperty(db, accountId, options.rawPropertyId, {
+    const rawPropertyId = options.rawPropertyId;
+    const dedupKey = `${accountId}:${rawPropertyId}`;
+    const now = Date.now();
+    pruneSurgicalDedup(now);
+
+    // R6: primeiras chamadas iguais executam; duplicatas na janela curta não tocam o banco.
+    if (wasRecentlyExecuted(dedupKey, now)) {
+      return {
+        executed: false,
+        deduplicated: true,
+        upsertedProjections: 0,
+        deactivatedOrphans: 0,
+        recalculatedProperties: 0,
+        archivedContactMatchesCleaned: 0,
+        inventoryRowsRead: 0,
+        projectionRowsRead: 0,
+      };
+    }
+
+    const result = await reconcileSingleInventoryProperty(db, accountId, rawPropertyId, {
       suppressNotifications: options.suppressNotifications,
     });
+
+    // Falha parcial não entra no dedup: o retry do chamador (após 503) precisa executar de novo.
+    if (!result.partial) {
+      recentSurgicalRuns.set(dedupKey, Date.now());
+      pruneSurgicalDedup(Date.now());
+    }
+    return result;
   }
 
   const now = Date.now();
@@ -541,8 +690,12 @@ export async function reconcileInventoryWithProjections(
       };
     }
 
+    const inventoryAccountId = resolveInventoryAccountId(accountId);
     const [{ data: invRows, error: invErr }, { data: projRows, error: projErr }] = await Promise.all([
-      invTable.select('property_id, account_id, property_data, updated_at'),
+      // R1: o full-sweep lê apenas o catálogo do dono real (compartilhado só para contas vinculadas).
+      invTable
+        .select('property_id, account_id, property_data, updated_at')
+        .eq('account_id', inventoryAccountId),
       db
         .from('property_match_projections')
         .select(PROJECTION_SELECT_COLUMNS)
@@ -594,31 +747,12 @@ export async function reconcileInventoryWithProjections(
       if (deletedSet.has(candidate.property_id)) continue;
 
       seenPropertyIds.add(candidate.property_id);
-      const existing = existingMap.get(candidate.property_id);
+      const existing = existingMap.get(candidate.property_id) || null;
 
-      const isNew = !existing;
-      const isRelevantChange =
-        isNew ||
-        isMatchRelevantProjectionChange(
-          existing as Record<string, unknown>,
-          candidate as unknown as Record<string, unknown>
-        );
-      const isCosmeticChange =
-        !isNew &&
-        !isRelevantChange &&
-        (existing.title !== candidate.title ||
-          (existing.cover_url || null) !== (candidate.cover_url || null) ||
-          (existing.public_url || null) !== (candidate.public_url || null));
+      const action = evaluateProjectionAction(existing, candidate);
+      if (action.projection) projectionsToUpsert.push(action.projection);
 
-      if (isNew || isRelevantChange || isCosmeticChange) {
-        projectionsToUpsert.push({
-          ...candidate,
-          cover_url: candidate.cover_url || (existing?.cover_url as string) || null,
-          public_url: candidate.public_url || (existing?.public_url as string) || null,
-        });
-      }
-
-      if (isNew || isRelevantChange) {
+      if (action.shouldRecalculate) {
         const invUpdatedMs = inv.updated_at ? new Date(inv.updated_at).getTime() : 0;
         const isRecentUpdate =
           invUpdatedMs > 0 && Date.now() - invUpdatedMs <= 24 * 60 * 60 * 1000;
@@ -720,4 +854,5 @@ export function resetInventoryReconcileWatermark(accountId?: string): void {
   } else {
     lastReconcileByAccount.clear();
   }
+  recentSurgicalRuns.clear();
 }

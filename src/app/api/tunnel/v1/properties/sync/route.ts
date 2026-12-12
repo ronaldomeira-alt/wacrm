@@ -73,6 +73,21 @@ export async function POST(request: Request) {
       const reconcileStats = await reconcileInventoryWithProjections(ctx.db, ctx.accountId, {
         rawPropertyId,
       });
+
+      // R3: falha parcial no modo cirúrgico precisa ser 503 para o chamador tentar de novo;
+      // o payload expõe apenas estatísticas seguras (nada de property_data ou erro bruto).
+      if (reconcileStats.partial) {
+        return NextResponse.json(
+          {
+            success: false,
+            action: 'reconcile_partial',
+            mode: 'property',
+            reconcileStats,
+          },
+          { status: 503 }
+        );
+      }
+
       return NextResponse.json({
         success: true,
         action: 'reconciled',
