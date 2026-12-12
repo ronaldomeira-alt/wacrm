@@ -21,7 +21,8 @@ export interface TunnelAuthContext {
 
 /**
  * Valida a autenticação entre WACRM e Meus Imóveis.
- * Aceita Bearer token configurado em TUNNEL_API_KEY ou service role key.
+ * Exige exclusivamente o Bearer token configurado em TUNNEL_API_KEY (fail-closed);
+ * a service role key do Supabase não é aceita como credencial do túnel.
  */
 export async function authenticateTunnelRequest(request: Request): Promise<TunnelAuthContext | null> {
   let authHeader = request?.headers?.get('authorization') || '';
