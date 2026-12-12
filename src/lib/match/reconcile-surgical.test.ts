@@ -46,6 +46,15 @@ interface DbOptions {
   failSelects?: Record<string, Error | null>;
   /** Simula exceção lançada pelo transporte em SELECTs da tabela. */
   throwSelects?: Record<string, Error | null>;
+  /**
+   * Simula erro retornado em escritas. A chave aceita é `${tabela}.${modo}`
+   * (ex.: `property_match_projections.upsert`) ou apenas `${tabela}` para qualquer modo.
+   */
+  failWrites?: Record<string, Error | null>;
+  /** Simula exceção lançada pelo transporte em escritas (mesmas chaves de `failWrites`). */
+  throwWrites?: Record<string, Error | null>;
+  /** Falha de escrita que ocorre só na primeira chamada e depois é removida (retry saudável). */
+  failWritesOnce?: Record<string, Error | null>;
 }
 
 /**
@@ -83,6 +92,20 @@ function createDb(seed: Seed = {}, options: DbOptions = {}) {
       if (mode === 'select' && options.failSelects?.[table]) {
         stats.selects[table] = (stats.selects[table] || 0) + 1;
         return { data: null, error: options.failSelects[table] };
+      }
+
+      if (mode !== 'select') {
+        const writeKey = `${table}.${mode}`;
+        const onceErr = options.failWritesOnce?.[writeKey] || options.failWritesOnce?.[table];
+        if (onceErr) {
+          delete options.failWritesOnce?.[writeKey];
+          delete options.failWritesOnce?.[table];
+          return { data: null, error: onceErr };
+        }
+        const thrown = options.throwWrites?.[writeKey] || options.throwWrites?.[table];
+        if (thrown) throw thrown;
+        const failed = options.failWrites?.[writeKey] || options.failWrites?.[table];
+        if (failed) return { data: null, error: failed };
       }
 
       if (mode === 'select') {
@@ -575,19 +598,307 @@ describe('R6 — dedup curto em memória', () => {
   });
 });
 
-describe('R7 — falhas por tabela não derrubam a reconciliação', () => {
-  it('erro em deleted_match_properties é tratado como ausência de tombstone', async () => {
-    const db = createDb(baseSeed({ property_match_projections: [] }), {
-      throwSelects: { deleted_match_properties: new Error('tombstone indisponível') },
+describe('R2 — deleted_match_properties estritamente fail-closed', () => {
+  it('erro retornado no cirúrgico marca partial, não escreve e impede reativação', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const seed = () =>
+      baseSeed({
+        property_match_projections: [projectionFor(alphaInv)],
+        deleted_match_properties: [{ account_id: accountId, property_id: uuid }],
+      });
+    const failing = createDb(seed(), {
+      failSelects: { deleted_match_properties: new Error('tomb-secret-msg') },
     });
 
-    const stats = await reconcileInventoryWithProjections(db.db, accountId, {
+    const stats = await reconcileInventoryWithProjections(failing.db, accountId, {
       rawPropertyId: rawId,
     });
 
-    expect(stats.partial).toBeUndefined();
-    expect(stats.upsertedProjections).toBe(1);
-    expect(stats.inventoryRowsRead).toBe(1);
+    expect(stats.partial).toBe(true);
+    expect(stats.upsertedProjections).toBe(0);
+    expect(stats.deactivatedOrphans).toBe(0);
+    expect(failing.tables.property_match_projections[0].status).toBe('ativo');
+    const logged = JSON.stringify(warn.mock.calls);
+    expect(logged).toContain('read_tombstones');
+    expect(logged).not.toContain('tomb-secret-msg');
+    warn.mockRestore();
+  });
+
+  it('exceção na leitura de tombstones no cirúrgico também marca partial e permite retry saudável', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const seed = () =>
+      baseSeed({
+        property_match_projections: [projectionFor(alphaInv)],
+        deleted_match_properties: [{ account_id: accountId, property_id: uuid }],
+      });
+    const failing = createDb(seed(), {
+      throwSelects: { deleted_match_properties: new Error('tomb-boom') },
+    });
+
+    const stats = await reconcileInventoryWithProjections(failing.db, accountId, {
+      rawPropertyId: rawId,
+    });
+    expect(stats.partial).toBe(true);
+    expect(stats.upsertedProjections).toBe(0);
+    expect(failing.tables.property_match_projections[0].status).toBe('ativo');
+    expect(warn).toHaveBeenCalled();
+    warn.mockRestore();
+
+    // Retry imediato: a falha não entrou no dedup e o tombstone é respeitado.
+    const healthy = createDb(seed());
+    const retry = await reconcileInventoryWithProjections(healthy.db, accountId, {
+      rawPropertyId: rawId,
+    });
+    expect(retry.partial).toBeUndefined();
+    expect(retry.deactivatedOrphans).toBe(1);
+    expect(healthy.tables.property_match_projections[0].status).toBe('inativo');
+  });
+
+  it('full-sweep também retorna partial quando tombstones falham (error e exceção)', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    for (const opts of [
+      { failSelects: { deleted_match_properties: new Error('tomb-e') } },
+      { throwSelects: { deleted_match_properties: new Error('tomb-x') } },
+    ]) {
+      resetInventoryReconcileWatermark();
+      const db = createDb(baseSeed(), opts);
+      const stats = await reconcileInventoryWithProjections(db.db, accountId, { force: true });
+      expect(stats.partial).toBe(true);
+      expect(stats.upsertedProjections).toBe(0);
+    }
+    expect(JSON.stringify(warn.mock.calls)).not.toContain('tomb-e');
+    expect(JSON.stringify(warn.mock.calls)).not.toContain('tomb-x');
+    warn.mockRestore();
+  });
+});
+
+describe('R3 — INVENTORY_SHARED_ACCOUNT_IDS aditiva, validada e sem vazamento', () => {
+  const extraAccountId = '33333333-3333-4333-8333-333333333333';
+
+  it('preserva as 3 contas padrão e adiciona UUID válido da env; conta estranha segue isolada', () => {
+    process.env.INVENTORY_SHARED_ACCOUNT_IDS = extraAccountId;
+    expect(resolveInventoryAccountId(accountId)).toBe(SHARED_INVENTORY_ACCOUNT_ID);
+    expect(resolveInventoryAccountId(thirdLinkedAccountId)).toBe(SHARED_INVENTORY_ACCOUNT_ID);
+    expect(resolveInventoryAccountId(extraAccountId)).toBe(SHARED_INVENTORY_ACCOUNT_ID);
+    expect(resolveInventoryAccountId(foreignAccountId)).toBe(foreignAccountId);
+    delete process.env.INVENTORY_SHARED_ACCOUNT_IDS;
+  });
+
+  it('ignora entradas inválidas com warning apenas da contagem, sem vazar o texto bruto', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    process.env.INVENTORY_SHARED_ACCOUNT_IDS = `not-a-uuid, ,${extraAccountId}`;
+
+    try {
+      expect(resolveInventoryAccountId(accountId)).toBe(SHARED_INVENTORY_ACCOUNT_ID);
+      expect(resolveInventoryAccountId(extraAccountId)).toBe(SHARED_INVENTORY_ACCOUNT_ID);
+      expect(resolveInventoryAccountId(foreignAccountId)).toBe(foreignAccountId);
+
+      // Warning único para o mesmo valor de env, apenas com a contagem.
+      resolveInventoryAccountId(accountId);
+      expect(warn).toHaveBeenCalledTimes(1);
+      const logged = JSON.stringify(warn.mock.calls);
+      expect(logged).toContain('"invalidEntriesCount":2');
+      expect(logged).not.toContain('not-a-uuid');
+
+      // Reset de estado (como nos testes) permite avisar de novo.
+      resetInventoryReconcileWatermark();
+      resolveInventoryAccountId(accountId);
+      expect(warn).toHaveBeenCalledTimes(2);
+    } finally {
+      delete process.env.INVENTORY_SHARED_ACCOUNT_IDS;
+      warn.mockRestore();
+    }
+  });
+});
+
+describe('R1 — falhas de escrita no modo cirúrgico marcam partial e permitem retry', () => {
+  it('falha no upsert marca partial sem recalcular e o retry grava a projeção', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const failing = createDb(baseSeed({ property_match_projections: [] }), {
+      failWrites: { 'property_match_projections.upsert': new Error('upsert-secret-msg') },
+    });
+
+    const stats = await reconcileInventoryWithProjections(failing.db, accountId, {
+      rawPropertyId: rawId,
+    });
+
+    expect(stats.partial).toBe(true);
+    expect(stats.upsertedProjections).toBe(0);
+    expect(stats.recalculatedProperties).toBe(0);
+    expect(recalcMock).not.toHaveBeenCalled();
+    expect(failing.tables.property_match_projections).toHaveLength(0);
+    const logged = JSON.stringify(warn.mock.calls);
+    expect(logged).toContain('upsert_projection');
+    expect(logged).not.toContain('upsert-secret-msg');
+    warn.mockRestore();
+
+    // Fora do dedup: retry imediato executa e grava.
+    const healthy = createDb(baseSeed({ property_match_projections: [] }));
+    const retry = await reconcileInventoryWithProjections(healthy.db, accountId, {
+      rawPropertyId: rawId,
+    });
+    expect(retry.partial).toBeUndefined();
+    expect(retry.upsertedProjections).toBe(1);
+    expect(recalcMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('falha no update de desativação marca partial; retry desativa e limpa o match novo', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const seed = () =>
+      baseSeed({
+        inventory_properties: [structuredClone(betaInv)],
+        property_match_projections: [projectionFor(betaInv), projectionFor(alphaInv)],
+        lead_property_matches: [
+          { id: 'm-alpha', account_id: accountId, property_id: uuid, lead_id: 'lead-1', match_status: 'novo' },
+          { id: 'm-beta', account_id: accountId, property_id: betaUuid, lead_id: 'lead-1', match_status: 'novo' },
+        ],
+      });
+    const failing = createDb(seed(), {
+      failWrites: { 'property_match_projections.update': new Error('deact-secret-msg') },
+    });
+
+    const stats = await reconcileInventoryWithProjections(failing.db, accountId, {
+      rawPropertyId: rawId,
+    });
+
+    expect(stats.partial).toBe(true);
+    expect(stats.deactivatedOrphans).toBe(0);
+    const alphaProj = failing.tables.property_match_projections.find((row) => row.property_id === uuid);
+    expect(alphaProj?.status).toBe('ativo');
+    expect(JSON.stringify(warn.mock.calls)).not.toContain('deact-secret-msg');
+    warn.mockRestore();
+
+    const healthy = createDb(seed());
+    const retry = await reconcileInventoryWithProjections(healthy.db, accountId, {
+      rawPropertyId: rawId,
+    });
+    expect(retry.partial).toBeUndefined();
+    expect(retry.deactivatedOrphans).toBe(1);
+    expect(
+      healthy.tables.property_match_projections.find((row) => row.property_id === uuid)?.status
+    ).toBe('inativo');
+    expect(healthy.tables.lead_property_matches.map((row) => row.id)).toEqual(['m-beta']);
+  });
+
+  it('delete falhando após projeção já inativa: partial e retry limpa o match novo órfão', async () => {
+    const seed = () =>
+      baseSeed({
+        inventory_properties: [structuredClone(betaInv)],
+        property_match_projections: [
+          projectionFor(betaInv),
+          { ...projectionFor(alphaInv), status: 'inativo' },
+        ],
+        lead_property_matches: [
+          { id: 'm-alpha', account_id: accountId, property_id: uuid, lead_id: 'lead-1', match_status: 'novo' },
+          { id: 'm-beta', account_id: accountId, property_id: betaUuid, lead_id: 'lead-1', match_status: 'novo' },
+        ],
+      });
+    const failing = createDb(seed(), {
+      failWritesOnce: { 'lead_property_matches.delete': new Error('delete-secret-msg') },
+    });
+
+    const stats = await reconcileInventoryWithProjections(failing.db, accountId, {
+      rawPropertyId: rawId,
+    });
+    expect(stats.partial).toBe(true);
+    expect(stats.deactivatedOrphans).toBe(0);
+    expect(failing.tables.lead_property_matches.map((row) => row.id)).toEqual(['m-alpha', 'm-beta']);
+
+    // Retry imediato no mesmo banco: a falha única já foi consumida e a limpeza idempotente ocorre.
+    const retry = await reconcileInventoryWithProjections(failing.db, accountId, {
+      rawPropertyId: rawId,
+    });
+    expect(retry.partial).toBeUndefined();
+    expect(failing.tables.lead_property_matches.map((row) => row.id)).toEqual(['m-beta']);
+  });
+});
+
+describe('R4 — dedup in-flight por accountId:rawPropertyId', () => {
+  it('duas chamadas simultâneas da mesma chave fazem 1 leitura e 1 escrita', async () => {
+    const db = createDb(baseSeed({ property_match_projections: [] }));
+
+    const [leader, follower] = await Promise.all([
+      reconcileInventoryWithProjections(db.db, accountId, { rawPropertyId: rawId }),
+      reconcileInventoryWithProjections(db.db, accountId, { rawPropertyId: rawId }),
+    ]);
+
+    expect(leader.executed).toBe(true);
+    expect(follower.executed).toBe(false);
+    expect(follower.deduplicated).toBe(true);
+    expect(follower.inventoryRowsRead).toBe(0);
+    expect(db.stats.selects.inventory_properties).toBe(1);
+    expect(
+      db.tables.property_match_projections.filter((row) => row.property_id === uuid)
+    ).toHaveLength(1);
+    expect(recalcMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('imóveis distintos em paralelo executam ambos', async () => {
+    const db = createDb(baseSeed({ property_match_projections: [] }));
+
+    const [alpha, beta] = await Promise.all([
+      reconcileInventoryWithProjections(db.db, accountId, { rawPropertyId: rawId }),
+      reconcileInventoryWithProjections(db.db, accountId, { rawPropertyId: betaRawId }),
+    ]);
+
+    expect(alpha.executed).toBe(true);
+    expect(beta.executed).toBe(true);
+    expect(db.stats.selects.inventory_properties).toBe(2);
+    expect(
+      db.tables.property_match_projections.filter(
+        (row) => row.property_id === uuid || row.property_id === betaUuid
+      )
+    ).toHaveLength(2);
+  });
+
+  it('falha parcial in-flight propaga partial para as duas e o retry imediato executa', async () => {
+    const failing = createDb(baseSeed({ property_match_projections: [] }), {
+      failWrites: { 'property_match_projections.upsert': new Error('inflight-secret') },
+    });
+
+    const [leader, follower] = await Promise.all([
+      reconcileInventoryWithProjections(failing.db, accountId, { rawPropertyId: rawId }),
+      reconcileInventoryWithProjections(failing.db, accountId, { rawPropertyId: rawId }),
+    ]);
+
+    expect(leader.partial).toBe(true);
+    expect(follower.partial).toBe(true);
+    expect(follower.deduplicated).toBeUndefined();
+
+    const healthy = createDb(baseSeed({ property_match_projections: [] }));
+    const retry = await reconcileInventoryWithProjections(healthy.db, accountId, {
+      rawPropertyId: rawId,
+    });
+    expect(retry.partial).toBeUndefined();
+    expect(retry.executed).toBe(true);
+    expect(retry.upsertedProjections).toBe(1);
+  });
+
+  it('poda o Map de dedup no teto de 2000 entradas', async () => {
+    const spy = vi.spyOn(Date, 'now').mockReturnValue(9_000_000);
+    const db = createDb(baseSeed({ property_match_projections: [] }));
+
+    try {
+      for (let i = 0; i < 2001; i += 1) {
+        await reconcileInventoryWithProjections(db.db, accountId, {
+          rawPropertyId: `dev-bulk-${i}`,
+        });
+      }
+
+      const oldest = await reconcileInventoryWithProjections(db.db, accountId, {
+        rawPropertyId: 'dev-bulk-0',
+      });
+      expect(oldest.executed).toBe(true);
+      expect(oldest.deduplicated).toBeUndefined();
+
+      const newest = await reconcileInventoryWithProjections(db.db, accountId, {
+        rawPropertyId: 'dev-bulk-2000',
+      });
+      expect(newest.executed).toBe(false);
+      expect(newest.deduplicated).toBe(true);
+    } finally {
+      spy.mockRestore();
+    }
   });
 });
 
@@ -741,6 +1052,57 @@ describe('Rota do túnel — validação estrita e autenticação (R1/R4)', () =
     expect(body.action).toBe('reconcile_partial');
     expect(body.reconcileStats.partial).toBe(true);
     expect(JSON.stringify(body)).not.toContain('proj-boom-secreto');
+  });
+
+  it('R1: falha de escrita (upsert) responde 503 seguro e retry imediato retorna 200', async () => {
+    const failing = createDb(baseSeed({ property_match_projections: [] }), {
+      failWrites: { 'property_match_projections.upsert': new Error('write-secret-msg') },
+    });
+    pushMocks.supabaseAdmin.mockReturnValue(failing.db);
+
+    const first = await postTunnelSyncRoute(
+      request({ trigger_reconcile: true, property_id: rawId })
+    );
+    const firstBody = await first.json();
+    const firstText = JSON.stringify(firstBody);
+
+    expect(first.status).toBe(503);
+    expect(firstBody.action).toBe('reconcile_partial');
+    expect(firstBody.reconcileStats.partial).toBe(true);
+    expect(firstBody.reconcileStats.upsertedProjections).toBe(0);
+    expect(firstText).not.toContain('write-secret-msg');
+
+    const healthy = createDb(baseSeed({ property_match_projections: [] }));
+    pushMocks.supabaseAdmin.mockReturnValue(healthy.db);
+    const retry = await postTunnelSyncRoute(
+      request({ trigger_reconcile: true, property_id: rawId })
+    );
+    const retryBody = await retry.json();
+    expect(retry.status).toBe(200);
+    expect(retryBody.reconcileStats.upsertedProjections).toBe(1);
+  });
+
+  it('R2: falha de tombstones responde 503 e não desativa projeção ativa', async () => {
+    const failing = createDb(
+      baseSeed({
+        property_match_projections: [projectionFor(alphaInv)],
+        deleted_match_properties: [{ account_id: accountId, property_id: uuid }],
+      }),
+      { throwSelects: { deleted_match_properties: new Error('tomb-route-secret') } }
+    );
+    pushMocks.supabaseAdmin.mockReturnValue(failing.db);
+
+    const response = await postTunnelSyncRoute(
+      request({ trigger_reconcile: true, property_id: rawId })
+    );
+    const body = await response.json();
+
+    expect(response.status).toBe(503);
+    expect(body.action).toBe('reconcile_partial');
+    expect(JSON.stringify(body)).not.toContain('tomb-route-secret');
+    expect(
+      failing.tables.property_match_projections.find((row) => row.property_id === uuid)?.status
+    ).toBe('ativo');
   });
 
   it('trigger_reconcile sem property_id mantém o full-sweep e respeita o cooldown', async () => {

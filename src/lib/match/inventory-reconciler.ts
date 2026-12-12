@@ -17,17 +17,45 @@ const DEFAULT_SHARED_CATALOG_ACCOUNTS: readonly string[] = [
   '7f434d39-87d8-4d16-8262-e3006908d1c5',
 ];
 
-/** Lista explícita de contas vinculadas ao catálogo compartilhado (env opcional sobrepõe). */
+const ACCOUNT_UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+// R3: guarda o último valor bruto da env já avisado, para não repetir o warning em loop.
+let lastInvalidSharedEnvValue: string | null = null;
+
+/**
+ * R3: lista de contas do catálogo compartilhado — união aditiva.
+ *
+ * As 3 contas padrão permanecem SEMPRE presentes, mesmo que a env esteja ausente, vazia
+ * ou malformada. A env `INVENTORY_SHARED_ACCOUNT_IDS` só ADICIONA UUIDs válidos; entradas
+ * inválidas são ignoradas com warning que expõe apenas a contagem (nunca o texto bruto).
+ */
 function sharedCatalogAccounts(): readonly string[] {
+  const resolved = new Set<string>(
+    DEFAULT_SHARED_CATALOG_ACCOUNTS.map((value) => value.toLowerCase())
+  );
   const configured = String(process.env.INVENTORY_SHARED_ACCOUNT_IDS || '').trim();
-  if (configured) {
-    const ids = configured
-      .split(',')
-      .map((value) => value.trim().toLowerCase())
-      .filter(Boolean);
-    if (ids.length > 0) return ids;
+  if (!configured) return [...resolved];
+
+  let invalidEntriesCount = 0;
+  for (const rawEntry of configured.split(',')) {
+    const entry = rawEntry.trim().toLowerCase();
+    if (!entry || !ACCOUNT_UUID_RE.test(entry)) {
+      invalidEntriesCount += 1;
+      continue;
+    }
+    resolved.add(entry);
   }
-  return DEFAULT_SHARED_CATALOG_ACCOUNTS.map((value) => value.toLowerCase());
+
+  if (invalidEntriesCount > 0 && lastInvalidSharedEnvValue !== configured) {
+    lastInvalidSharedEnvValue = configured;
+    console.warn(
+      '[reconcileInventory] INVENTORY_SHARED_ACCOUNT_IDS contém entradas inválidas ignoradas',
+      { invalidEntriesCount }
+    );
+  }
+
+  return [...resolved];
 }
 
 /**
@@ -45,6 +73,25 @@ export function resolveInventoryAccountId(accountId: string): string {
 const SURGICAL_DEDUP_WINDOW_MS = 1500;
 const SURGICAL_DEDUP_MAX_ENTRIES = 2000;
 const recentSurgicalRuns = new Map<string, number>();
+// R4 (QA O-03): dedup in-flight — chamadas concorrentes da mesma chave aguardam a líder.
+const inFlightSurgicalRuns = new Map<string, Promise<ReconcileInventoryResult>>();
+
+function emptyDedupResult(): ReconcileInventoryResult {
+  return {
+    executed: false,
+    deduplicated: true,
+    upsertedProjections: 0,
+    deactivatedOrphans: 0,
+    recalculatedProperties: 0,
+    archivedContactMatchesCleaned: 0,
+    inventoryRowsRead: 0,
+    projectionRowsRead: 0,
+  };
+}
+
+function logSafeReconcileWarning(message: string, meta: Record<string, unknown>): void {
+  console.warn(`[reconcileInventory] ${message}`, meta);
+}
 
 function pruneSurgicalDedup(now: number): void {
   for (const [key, timestamp] of [...recentSurgicalRuns.entries()]) {
@@ -396,6 +443,11 @@ async function reconcileSingleInventoryProperty(
       .eq('property_id', rawPropertyId);
 
     if (invErr) {
+      logSafeReconcileWarning('Falha ao ler o imóvel no inventário', {
+        accountId,
+        rawPropertyId,
+        stage: 'read_inventory',
+      });
       return {
         executed: true,
         partial: true,
@@ -418,29 +470,41 @@ async function reconcileSingleInventoryProperty(
     const canonicalPropertyId = candidate?.property_id || ensurePropertyUuid(rawPropertyId);
 
     // 2. Projeção e tombstone estritamente deste accountId + property_id canônico.
-    const [{ data: projRow, error: projErr }, tombstoneIds] = await Promise.all([
+    //    R2: a leitura de tombstones é fail-closed — qualquer falha impede escrita e força retry.
+    const [projResult, tombstoneRead] = await Promise.all([
       db
         .from('property_match_projections')
         .select(PROJECTION_SELECT_COLUMNS)
         .eq('account_id', accountId)
         .eq('property_id', canonicalPropertyId)
         .maybeSingle(),
-      (async () => {
+      (async (): Promise<{ ok: boolean; ids: string[] }> => {
         try {
           const delTable = db.from('deleted_match_properties');
-          if (typeof delTable?.select !== 'function') return [];
-          const { data: delRows } = await delTable
+          if (typeof delTable?.select !== 'function') return { ok: false, ids: [] };
+          const { data: delRows, error: delErr } = await delTable
             .select('property_id')
             .eq('account_id', accountId)
             .eq('property_id', canonicalPropertyId);
-          return (delRows || []).map((r: { property_id: string }) => String(r.property_id));
+          if (delErr) return { ok: false, ids: [] };
+          return {
+            ok: true,
+            ids: (delRows || []).map((r: { property_id: string }) => String(r.property_id)),
+          };
         } catch {
-          return [];
+          return { ok: false, ids: [] };
         }
       })(),
     ]);
+    const projRow = projResult.data;
+    const projErr = projResult.error;
 
     if (projErr) {
+      logSafeReconcileWarning('Falha ao ler a projeção do imóvel', {
+        accountId,
+        canonicalPropertyId,
+        stage: 'read_projection',
+      });
       return {
         executed: true,
         partial: true,
@@ -452,6 +516,26 @@ async function reconcileSingleInventoryProperty(
         projectionRowsRead: 0,
       };
     }
+
+    if (!tombstoneRead.ok) {
+      logSafeReconcileWarning('Falha ao ler deleted_match_properties; reconciliação abortada', {
+        accountId,
+        canonicalPropertyId,
+        stage: 'read_tombstones',
+      });
+      return {
+        executed: true,
+        partial: true,
+        upsertedProjections,
+        deactivatedOrphans,
+        recalculatedProperties,
+        archivedContactMatchesCleaned: 0,
+        inventoryRowsRead: inventoryRows.length,
+        projectionRowsRead: projRow ? 1 : 0,
+      };
+    }
+
+    const tombstoneIds = tombstoneRead.ids;
 
     const existing = (projRow || null) as Record<string, unknown> | null;
     const hasTombstone = tombstoneIds.includes(canonicalPropertyId);
@@ -484,23 +568,64 @@ async function reconcileSingleInventoryProperty(
 
     // 3. Removido/tombstone: desativa exclusivamente este imóvel, como o full-sweep faria.
     if (removed) {
-      if (existing?.status === 'ativo') {
-        const nowIso = new Date().toISOString();
-        await db
-          .from('property_match_projections')
-          .update({ status: 'inativo', updated_at: nowIso })
-          .eq('account_id', accountId)
-          .eq('property_id', canonicalPropertyId);
-
-        await db
+      // R1: limpar os matches 'novo' ANTES da desativação garante retry idempotente
+      // (se o update passou e o delete falhou, a próxima tentativa ainda limpa o órfão).
+      if (existing) {
+        const { error: cleanErr } = await db
           .from('lead_property_matches')
           .delete()
           .eq('account_id', accountId)
           .eq('match_status', 'novo')
           .eq('property_id', canonicalPropertyId);
 
-        deactivatedOrphans = 1;
+        if (cleanErr) {
+          logSafeReconcileWarning('Falha ao limpar matches novo do imóvel removido', {
+            accountId,
+            canonicalPropertyId,
+            stage: 'clean_orphan_matches',
+          });
+          return {
+            executed: true,
+            partial: true,
+            upsertedProjections,
+            deactivatedOrphans: 0,
+            recalculatedProperties,
+            archivedContactMatchesCleaned: 0,
+            inventoryRowsRead: inventoryRows.length,
+            projectionRowsRead: 1,
+          };
+        }
+
+        if (existing?.status === 'ativo') {
+          const nowIso = new Date().toISOString();
+          const { error: deactErr } = await db
+            .from('property_match_projections')
+            .update({ status: 'inativo', updated_at: nowIso })
+            .eq('account_id', accountId)
+            .eq('property_id', canonicalPropertyId);
+
+          if (deactErr) {
+            logSafeReconcileWarning('Falha ao desativar a projeção do imóvel removido', {
+              accountId,
+              canonicalPropertyId,
+              stage: 'deactivate_projection',
+            });
+            return {
+              executed: true,
+              partial: true,
+              upsertedProjections,
+              deactivatedOrphans: 0,
+              recalculatedProperties,
+              archivedContactMatchesCleaned: 0,
+              inventoryRowsRead: inventoryRows.length,
+              projectionRowsRead: 1,
+            };
+          }
+
+          deactivatedOrphans = 1;
+        }
       }
+
       return {
         executed: true,
         upsertedProjections,
@@ -520,7 +645,26 @@ async function reconcileSingleInventoryProperty(
       const { error: upsertErr } = await db
         .from('property_match_projections')
         .upsert([action.projection], { onConflict: 'account_id,property_id' });
-      if (!upsertErr) upsertedProjections = 1;
+
+      if (upsertErr) {
+        logSafeReconcileWarning('Falha ao gravar a projeção do imóvel', {
+          accountId,
+          canonicalPropertyId: action.projection.property_id,
+          stage: 'upsert_projection',
+        });
+        return {
+          executed: true,
+          partial: true,
+          upsertedProjections: 0,
+          deactivatedOrphans,
+          recalculatedProperties: 0,
+          archivedContactMatchesCleaned: 0,
+          inventoryRowsRead: inventoryRows.length,
+          projectionRowsRead: existing ? 1 : 0,
+        };
+      }
+
+      upsertedProjections = 1;
     }
 
     if (action.shouldRecalculate) {
@@ -544,7 +688,12 @@ async function reconcileSingleInventoryProperty(
       projectionRowsRead: existing ? 1 : 0,
     };
   } catch (err) {
-    console.warn('[reconcileInventory] Erro na reconciliação cirúrgica:', err);
+    logSafeReconcileWarning('Erro na reconciliação cirúrgica', {
+      accountId,
+      rawPropertyId,
+      stage: 'reconcile_surgical',
+      errorName: err instanceof Error ? err.name : 'unknown',
+    });
     return {
       executed: true,
       partial: true,
@@ -583,28 +732,43 @@ export async function reconcileInventoryWithProjections(
 
     // R6: primeiras chamadas iguais executam; duplicatas na janela curta não tocam o banco.
     if (wasRecentlyExecuted(dedupKey, now)) {
-      return {
-        executed: false,
-        deduplicated: true,
-        upsertedProjections: 0,
-        deactivatedOrphans: 0,
-        recalculatedProperties: 0,
-        archivedContactMatchesCleaned: 0,
-        inventoryRowsRead: 0,
-        projectionRowsRead: 0,
-      };
+      return emptyDedupResult();
     }
 
-    const result = await reconcileSingleInventoryProperty(db, accountId, rawPropertyId, {
+    // R4 (QA O-03): chamada concorrente da mesma chave aguarda a líder; nunca faz leitura/escrita dupla.
+    const inFlight = inFlightSurgicalRuns.get(dedupKey);
+    if (inFlight) {
+      const leaderResult = await inFlight;
+      if (leaderResult.partial) {
+        // Falha parcial sempre propaga 503 para quem esperou — nunca um falso 200 OK.
+        return { ...leaderResult };
+      }
+      return emptyDedupResult();
+    }
+
+    const runPromise = reconcileSingleInventoryProperty(db, accountId, rawPropertyId, {
       suppressNotifications: options.suppressNotifications,
     });
 
-    // Falha parcial não entra no dedup: o retry do chamador (após 503) precisa executar de novo.
-    if (!result.partial) {
-      recentSurgicalRuns.set(dedupKey, Date.now());
-      pruneSurgicalDedup(Date.now());
+    // Anti-DoS: não registra nova chave acima do teto (a execução continua normal).
+    if (inFlightSurgicalRuns.size < SURGICAL_DEDUP_MAX_ENTRIES) {
+      inFlightSurgicalRuns.set(dedupKey, runPromise);
     }
-    return result;
+
+    try {
+      const result = await runPromise;
+      // Falha parcial não entra no dedup: o retry do chamador (após 503) precisa executar de novo.
+      if (!result.partial) {
+        recentSurgicalRuns.set(dedupKey, Date.now());
+        pruneSurgicalDedup(Date.now());
+      }
+      return result;
+    } finally {
+      // Remoção garantida mesmo em exceção; nunca remove uma promise de outra execução.
+      if (inFlightSurgicalRuns.get(dedupKey) === runPromise) {
+        inFlightSurgicalRuns.delete(dedupKey);
+      }
+    }
   }
 
   const now = Date.now();
@@ -673,7 +837,11 @@ export async function reconcileInventoryWithProjections(
       }
     }
   } catch (err) {
-    console.warn('[reconcileInventory] Aviso na higienização de contatos inativos:', err);
+    logSafeReconcileWarning('Aviso na higienização de contatos inativos', {
+      accountId,
+      stage: 'clean_inactive_contacts',
+      errorName: err instanceof Error ? err.name : 'unknown',
+    });
   }
 
   try {
@@ -717,20 +885,35 @@ export async function reconcileInventoryWithProjections(
       };
     }
 
-    // Carrega imóveis explicitamente deletados para não ressuscitar tombstones
+    // Carrega imóveis explicitamente deletados para não ressuscitar tombstones.
+    // R2: no full-sweep, erro/exceção na leitura de tombstones também aborta como parcial.
     const deletedSet = new Set<string>();
-    try {
-      const delTable = db.from('deleted_match_properties');
-      if (typeof delTable?.select === 'function') {
-        const { data: delRows } = await delTable
+    const delTable = db.from('deleted_match_properties');
+    if (typeof delTable?.select === 'function') {
+      try {
+        const { data: delRows, error: delErr } = await delTable
           .select('property_id')
           .eq('account_id', accountId);
+        if (delErr) throw delErr;
         for (const r of (delRows || []) as Array<{ property_id: string }>) {
           deletedSet.add(r.property_id);
         }
+      } catch {
+        logSafeReconcileWarning(
+          'Falha ao ler deleted_match_properties no full-sweep; ciclo abortado',
+          { accountId, stage: 'read_tombstones' }
+        );
+        return {
+          executed: true,
+          partial: true,
+          upsertedProjections,
+          deactivatedOrphans,
+          recalculatedProperties,
+          archivedContactMatchesCleaned,
+          inventoryRowsRead,
+          projectionRowsRead,
+        };
       }
-    } catch {
-      // Ignora se a tabela não estiver acessível
     }
 
     const existingMap = new Map<string, Record<string, unknown>>();
@@ -826,7 +1009,11 @@ export async function reconcileInventoryWithProjections(
       }
     }
   } catch (err) {
-    console.warn('[reconcileInventory] Erro durante reconciliação:', err);
+    logSafeReconcileWarning('Erro durante reconciliação', {
+      accountId,
+      stage: 'reconcile_sweep',
+      errorName: err instanceof Error ? err.name : 'unknown',
+    });
     return {
       executed: true,
       partial: true,
@@ -855,4 +1042,6 @@ export function resetInventoryReconcileWatermark(accountId?: string): void {
     lastReconcileByAccount.clear();
   }
   recentSurgicalRuns.clear();
+  inFlightSurgicalRuns.clear();
+  lastInvalidSharedEnvValue = null;
 }
