@@ -220,6 +220,217 @@ export interface ReconcileInventoryResult {
   deactivatedOrphans: number;
   recalculatedProperties: number;
   archivedContactMatchesCleaned: number;
+  /** Linhas lidas de `inventory_properties` (prova de escopo cirúrgico). */
+  inventoryRowsRead?: number;
+  /** Linhas lidas de `property_match_projections` (prova de escopo cirúrgico). */
+  projectionRowsRead?: number;
+}
+
+/** Identificador aceito no modo cirúrgico: UUID, `dev-<hex>` e chaves externas legítimas. */
+const RECONCILE_PROPERTY_ID_RE = /^[A-Za-z0-9._:-]+$/;
+
+/**
+ * Valida estritamente `property_id` recebido do túnel (R1).
+ * Devolve o identificador normalizado ou `null` quando inválido (o chamador responde 400).
+ */
+export function validateReconcilePropertyId(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 128) return null;
+  if (!RECONCILE_PROPERTY_ID_RE.test(trimmed)) return null;
+  return trimmed;
+}
+
+const PROJECTION_SELECT_COLUMNS =
+  'property_id, account_id, code, title, operation, property_type, neighborhood, city, price_min, price_max, area_min, area_max, bedrooms_min, bedrooms_max, delivery_status, delivery_deadline, features, cover_url, public_url, status, updated_at';
+
+/**
+ * Reconciliação cirúrgica de um único imóvel (DEM-023 Etapa 3).
+ *
+ * Lê apenas a linha alvo (`property_id` cru) e a projeção/tombstone do `accountId`,
+ * reproduzindo exatamente a decisão do full-sweep para aquele imóvel, sem varredura
+ * global de órfãos e sem higienização global de contatos.
+ */
+async function reconcileSingleInventoryProperty(
+  db: SupabaseClient,
+  accountId: string,
+  rawPropertyId: string,
+  options?: { suppressNotifications?: boolean }
+): Promise<ReconcileInventoryResult> {
+  let upsertedProjections = 0;
+  let deactivatedOrphans = 0;
+  let recalculatedProperties = 0;
+
+  try {
+    const invTable = db.from('inventory_properties');
+    if (typeof invTable?.select !== 'function') {
+      return {
+        executed: true,
+        partial: true,
+        upsertedProjections,
+        deactivatedOrphans,
+        recalculatedProperties,
+        archivedContactMatchesCleaned: 0,
+        inventoryRowsRead: 0,
+        projectionRowsRead: 0,
+      };
+    }
+
+    // 1. Apenas o imóvel alvo; sem filtro de conta aqui porque o id cru é compartilhado
+    //    pelo Meus Imóveis. A seleção multi-tenant acontece abaixo (R2.4).
+    const { data: invRows, error: invErr } = await invTable
+      .select('property_id, account_id, property_data, updated_at')
+      .eq('property_id', rawPropertyId);
+
+    if (invErr) {
+      return {
+        executed: true,
+        partial: true,
+        upsertedProjections,
+        deactivatedOrphans,
+        recalculatedProperties,
+        archivedContactMatchesCleaned: 0,
+        inventoryRowsRead: 0,
+        projectionRowsRead: 0,
+      };
+    }
+
+    const inventoryRows = (invRows || []) as InventoryPropertyRawRow[];
+    const invRow =
+      inventoryRows.find((row) => row.account_id === accountId) || inventoryRows[0] || null;
+    const candidate = invRow ? inventoryRowToProjectionRow(invRow, accountId) : null;
+    const canonicalPropertyId = candidate?.property_id || ensurePropertyUuid(rawPropertyId);
+
+    // 2. Projeção e tombstone estritamente deste accountId + property_id canônico.
+    const [{ data: projRow, error: projErr }, tombstoneIds] = await Promise.all([
+      db
+        .from('property_match_projections')
+        .select(PROJECTION_SELECT_COLUMNS)
+        .eq('account_id', accountId)
+        .eq('property_id', canonicalPropertyId)
+        .maybeSingle(),
+      (async () => {
+        try {
+          const delTable = db.from('deleted_match_properties');
+          if (typeof delTable?.select !== 'function') return [];
+          const { data: delRows } = await delTable
+            .select('property_id')
+            .eq('account_id', accountId)
+            .eq('property_id', canonicalPropertyId);
+          return (delRows || []).map((r: { property_id: string }) => String(r.property_id));
+        } catch {
+          return [];
+        }
+      })(),
+    ]);
+
+    if (projErr) {
+      return {
+        executed: true,
+        partial: true,
+        upsertedProjections,
+        deactivatedOrphans,
+        recalculatedProperties,
+        archivedContactMatchesCleaned: 0,
+        inventoryRowsRead: inventoryRows.length,
+        projectionRowsRead: 0,
+      };
+    }
+
+    const existing = (projRow || null) as Record<string, unknown> | null;
+    const removed = !candidate || tombstoneIds.includes(canonicalPropertyId);
+
+    // 3. Removido/tombstone: desativa exclusivamente este imóvel, como o full-sweep faria.
+    if (removed) {
+      if (existing?.status === 'ativo') {
+        const nowIso = new Date().toISOString();
+        await db
+          .from('property_match_projections')
+          .update({ status: 'inativo', updated_at: nowIso })
+          .eq('account_id', accountId)
+          .eq('property_id', canonicalPropertyId);
+
+        await db
+          .from('lead_property_matches')
+          .delete()
+          .eq('account_id', accountId)
+          .eq('match_status', 'novo')
+          .eq('property_id', canonicalPropertyId);
+
+        deactivatedOrphans = 1;
+      }
+      return {
+        executed: true,
+        upsertedProjections,
+        deactivatedOrphans,
+        recalculatedProperties,
+        archivedContactMatchesCleaned: 0,
+        inventoryRowsRead: inventoryRows.length,
+        projectionRowsRead: existing ? 1 : 0,
+      };
+    }
+
+    // 4. Mesma decisão do full-sweep para o imóvel alvo.
+    const isNew = !existing;
+    const projectionCandidate = candidate as ProjectionDbRow;
+    const isRelevantChange =
+      isNew ||
+      isMatchRelevantProjectionChange(
+        existing as Record<string, unknown>,
+        projectionCandidate as unknown as Record<string, unknown>
+      );
+    const isCosmeticChange =
+      !isNew &&
+      !isRelevantChange &&
+      (existing?.title !== projectionCandidate.title ||
+        ((existing?.cover_url as string | null) || null) !== (projectionCandidate.cover_url || null) ||
+        ((existing?.public_url as string | null) || null) !== (projectionCandidate.public_url || null));
+
+    if (isNew || isRelevantChange || isCosmeticChange) {
+      const { error: upsertErr } = await db.from('property_match_projections').upsert(
+        [
+          {
+            ...projectionCandidate,
+            cover_url: projectionCandidate.cover_url || (existing?.cover_url as string) || null,
+            public_url: projectionCandidate.public_url || (existing?.public_url as string) || null,
+          },
+        ],
+        { onConflict: 'account_id,property_id' }
+      );
+      if (!upsertErr) upsertedProjections = 1;
+    }
+
+    if (isNew || isRelevantChange) {
+      const invUpdatedMs = invRow?.updated_at ? new Date(invRow.updated_at).getTime() : 0;
+      const isRecentUpdate =
+        invUpdatedMs > 0 && Date.now() - invUpdatedMs <= 24 * 60 * 60 * 1000;
+      const isBulkCatchup = Boolean(options?.suppressNotifications);
+      await recalculateMatchesForProperty(db, accountId, projectionCandidate.property_id, {
+        suppressNotifications: isBulkCatchup || !isRecentUpdate,
+      });
+      recalculatedProperties = 1;
+    }
+
+    return {
+      executed: true,
+      upsertedProjections,
+      deactivatedOrphans,
+      recalculatedProperties,
+      archivedContactMatchesCleaned: 0,
+      inventoryRowsRead: inventoryRows.length,
+      projectionRowsRead: existing ? 1 : 0,
+    };
+  } catch (err) {
+    console.warn('[reconcileInventory] Erro na reconciliação cirúrgica:', err);
+    return {
+      executed: true,
+      partial: true,
+      upsertedProjections,
+      deactivatedOrphans,
+      recalculatedProperties,
+      archivedContactMatchesCleaned: 0,
+    };
+  }
 }
 
 /**
@@ -236,8 +447,17 @@ export async function reconcileInventoryWithProjections(
     force?: boolean;
     maxPropertiesToRecalculate?: number;
     suppressNotifications?: boolean;
+    /** Modo cirúrgico (DEM-023 Etapa 3): reconcilia só este imóvel, sem cooldown global. */
+    rawPropertyId?: string;
   }
 ): Promise<ReconcileInventoryResult> {
+  // R3: o modo cirúrgico executa imediatamente e NÃO grava o watermark global.
+  if (options?.rawPropertyId) {
+    return reconcileSingleInventoryProperty(db, accountId, options.rawPropertyId, {
+      suppressNotifications: options.suppressNotifications,
+    });
+  }
+
   const now = Date.now();
   const lastRun = lastReconcileByAccount.get(accountId) || 0;
   if (!options?.force && now - lastRun < RECONCILE_COOLDOWN_MS) {
@@ -255,6 +475,8 @@ export async function reconcileInventoryWithProjections(
   let deactivatedOrphans = 0;
   let recalculatedProperties = 0;
   let archivedContactMatchesCleaned = 0;
+  let inventoryRowsRead = 0;
+  let projectionRowsRead = 0;
 
   try {
     // 1. Higieniza matches 'novo' pertencentes a leads que já estão arquivados ou pausados
@@ -323,11 +545,11 @@ export async function reconcileInventoryWithProjections(
       invTable.select('property_id, account_id, property_data, updated_at'),
       db
         .from('property_match_projections')
-        .select(
-          'property_id, account_id, code, title, operation, property_type, neighborhood, city, price_min, price_max, area_min, area_max, bedrooms_min, bedrooms_max, delivery_status, delivery_deadline, features, cover_url, public_url, status, updated_at'
-        )
+        .select(PROJECTION_SELECT_COLUMNS)
         .eq('account_id', accountId),
     ]);
+    inventoryRowsRead = invRows?.length ?? 0;
+    projectionRowsRead = projRows?.length ?? 0;
 
     if (invErr || projErr || !invRows || invRows.length === 0) {
       return {
@@ -337,6 +559,8 @@ export async function reconcileInventoryWithProjections(
         deactivatedOrphans,
         recalculatedProperties,
         archivedContactMatchesCleaned,
+        inventoryRowsRead,
+        projectionRowsRead,
       };
     }
 
@@ -485,6 +709,8 @@ export async function reconcileInventoryWithProjections(
     deactivatedOrphans,
     recalculatedProperties,
     archivedContactMatchesCleaned,
+    inventoryRowsRead,
+    projectionRowsRead,
   };
 }
 

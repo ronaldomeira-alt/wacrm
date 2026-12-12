@@ -1,0 +1,544 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import type { SupabaseClient } from '@supabase/supabase-js';
+
+const pushMocks = vi.hoisted(() => ({
+  supabaseAdmin: vi.fn(),
+}));
+
+const recalcMock = vi.hoisted(() =>
+  vi.fn(async (...args: [unknown, string, string, { suppressNotifications?: boolean }?]) => {
+    void args;
+    return undefined;
+  })
+);
+
+vi.mock('../push/admin-client', () => ({
+  supabaseAdmin: pushMocks.supabaseAdmin,
+}));
+
+vi.mock('@/lib/match/service', () => ({
+  recalculateMatchesForProperty: recalcMock,
+}));
+
+import {
+  inventoryRowToProjectionRow,
+  reconcileInventoryWithProjections,
+  resetInventoryReconcileWatermark,
+  validateReconcilePropertyId,
+} from './inventory-reconciler';
+import { ensurePropertyUuid } from '../tunnel/auth';
+import { POST as postTunnelSyncRoute } from '@/app/api/tunnel/v1/properties/sync/route';
+
+type Row = Record<string, unknown>;
+
+interface Seed {
+  contacts?: Row[];
+  inventory_properties?: Row[];
+  property_match_projections?: Row[];
+  deleted_match_properties?: Row[];
+  lead_property_matches?: Row[];
+}
+
+/**
+ * Banco em memória mínimo para o reconciliador e a rota do túnel, com contadores
+ * de quantas consultas e linhas cada tabela devolveu (prova de escopo cirúrgico).
+ */
+function createDb(seed: Seed = {}) {
+  const tables: Record<string, Row[]> = {
+    contacts: (seed.contacts || []).map((r) => structuredClone(r)),
+    inventory_properties: (seed.inventory_properties || []).map((r) => structuredClone(r)),
+    property_match_projections: (seed.property_match_projections || []).map((r) => structuredClone(r)),
+    deleted_match_properties: (seed.deleted_match_properties || []).map((r) => structuredClone(r)),
+    lead_property_matches: (seed.lead_property_matches || []).map((r) => structuredClone(r)),
+  };
+  const stats = {
+    selects: {} as Record<string, number>,
+    rowsRead: {} as Record<string, number>,
+    eqCalls: [] as Array<{ table: string; column: string; value: unknown }>,
+  };
+  let idSeq = 1;
+
+  function builder(table: string) {
+    const filters: Array<(row: Row) => boolean> = [];
+    let mode: 'select' | 'update' | 'upsert' | 'delete' = 'select';
+    let payload: unknown = null;
+    let conflictColumns: string[] = [];
+
+    const execute = async () => {
+      const rows = tables[table] || [];
+      const matches = (row: Row) => filters.every((filter) => filter(row));
+
+      if (mode === 'select') {
+        const out = rows.filter(matches).map((row) => ({ ...row }));
+        stats.selects[table] = (stats.selects[table] || 0) + 1;
+        stats.rowsRead[table] = (stats.rowsRead[table] || 0) + out.length;
+        return { data: out, error: null };
+      }
+
+      if (mode === 'upsert') {
+        const items = (Array.isArray(payload) ? payload : [payload]) as Row[];
+        const saved: Row[] = [];
+        for (const item of items) {
+          const index = conflictColumns.length
+            ? rows.findIndex((row) => conflictColumns.every((column) => row[column] === item[column]))
+            : -1;
+          if (index >= 0) {
+            rows[index] = { ...rows[index], ...item };
+            saved.push(rows[index]);
+          } else {
+            const row = { id: `${table}-${idSeq++}`, ...item };
+            rows.push(row);
+            saved.push(row);
+          }
+        }
+        return { data: saved, error: null };
+      }
+
+      if (mode === 'update') {
+        const updated: Row[] = [];
+        for (let i = 0; i < rows.length; i++) {
+          if (matches(rows[i])) {
+            rows[i] = { ...rows[i], ...(payload as Row) };
+            updated.push(rows[i]);
+          }
+        }
+        return { data: updated, error: null };
+      }
+
+      const removed: Row[] = [];
+      for (let i = rows.length - 1; i >= 0; i--) {
+        if (matches(rows[i])) removed.push(...rows.splice(i, 1));
+      }
+      return { data: removed, error: null };
+    };
+
+    const chain: Record<string, unknown> = {
+      select: () => chain,
+      eq: (column: string, value: unknown) => {
+        stats.eqCalls.push({ table, column, value });
+        filters.push((row) => row[column] === value);
+        return chain;
+      },
+      in: (column: string, values: unknown[]) => {
+        const set = new Set(values);
+        filters.push((row) => set.has(row[column]));
+        return chain;
+      },
+      is: (column: string, value: unknown) => {
+        filters.push((row) =>
+          value === null ? row[column] === null || row[column] === undefined : row[column] === value
+        );
+        return chain;
+      },
+      order: () => chain,
+      limit: () => chain,
+      range: () => chain,
+      upsert: (data: unknown, opts?: { onConflict?: string }) => {
+        mode = 'upsert';
+        payload = data;
+        conflictColumns = (opts?.onConflict || '')
+          .split(',')
+          .map((value) => value.trim())
+          .filter(Boolean);
+        return chain;
+      },
+      update: (data: unknown) => {
+        mode = 'update';
+        payload = data;
+        return chain;
+      },
+      delete: () => {
+        mode = 'delete';
+        return chain;
+      },
+      maybeSingle: async () => {
+        const result = await execute();
+        const first = Array.isArray(result.data) ? result.data[0] || null : result.data;
+        return { data: first, error: result.error };
+      },
+      single: async () => {
+        const result = await execute();
+        const first = Array.isArray(result.data) ? result.data[0] || null : result.data;
+        return { data: first, error: result.error };
+      },
+      then: (resolve: (value: unknown) => void, reject?: (error: unknown) => void) =>
+        execute().then(resolve, reject),
+    };
+
+    return chain;
+  }
+
+  const db = {
+    from: (table: string) => builder(table),
+    rpc: vi.fn().mockResolvedValue({ data: null, error: null }),
+  } as unknown as SupabaseClient;
+
+  return { db, tables, stats };
+}
+
+const accountId = 'f8d2ae51-e393-4a74-a432-ddab0610837e';
+const otherAccountId = '52716edc-399e-4d4c-9788-0d6b04c0031f';
+const rawId = 'dev-alpha-001';
+const uuid = ensurePropertyUuid(rawId);
+const betaRawId = 'dev-beta-002';
+const betaUuid = ensurePropertyUuid(betaRawId);
+const recent = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+
+function invRow(propertyId: string, data: Row, extra: Row = {}): Row {
+  return {
+    account_id: accountId,
+    property_id: propertyId,
+    updated_at: recent,
+    property_data: {
+      id: propertyId,
+      title: `Imóvel ${propertyId}`,
+      type: 'Apartamento',
+      purpose: 'Venda',
+      neighborhood: 'Bessa',
+      city: 'João Pessoa',
+      price: 500000,
+      bedrooms: 2,
+      area_m2: 70,
+      status: 'Ativo',
+      ativo: true,
+      ...data,
+    },
+    ...extra,
+  };
+}
+
+const alphaInv = invRow(rawId, { title: 'Alpha', price: 500000 }, { updated_at: recent });
+const betaInv = invRow(
+  betaRawId,
+  { title: 'Beta', neighborhood: 'Manaíra', price: 800000, bedrooms: 3, area_m2: 90 },
+  { updated_at: recent }
+);
+
+function projectionFor(inv: Row): Row {
+  return {
+    ...inventoryRowToProjectionRow(inv as never, accountId),
+    id: `proj-${String(inv.property_id)}`,
+  };
+}
+
+function baseSeed(overrides: Partial<Seed> = {}): Seed {
+  return {
+    contacts: [],
+    inventory_properties: [structuredClone(alphaInv), structuredClone(betaInv)],
+    property_match_projections: [projectionFor(betaInv)],
+    deleted_match_properties: [],
+    lead_property_matches: [],
+    ...overrides,
+  };
+}
+
+function recalcCalls() {
+  return recalcMock.mock.calls.map((call) => ({
+    accountId: call[1],
+    propertyId: call[2],
+    options: call[3],
+  }));
+}
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  resetInventoryReconcileWatermark();
+});
+
+describe('Equivalência 1:1 — full-sweep vs. reconciliação cirúrgica', () => {
+  it('imóvel novo: mesma projeção gravada, mesmo recálculo e apenas 1 linha de inventário lida', async () => {
+    const full = createDb(baseSeed());
+    const surgical = createDb(baseSeed());
+
+    const fullStats = await reconcileInventoryWithProjections(full.db, accountId, { force: true });
+    const surgicalStats = await reconcileInventoryWithProjections(surgical.db, accountId, {
+      rawPropertyId: rawId,
+    });
+
+    const target = (tables: Record<string, Row[]>) =>
+      tables.property_match_projections.find((row) => row.property_id === uuid);
+    expect(target(surgical.tables)).toEqual(target(full.tables));
+    expect(target(full.tables)?.price_min).toBe(500000);
+    const calls = recalcCalls();
+    expect(calls).toHaveLength(2);
+    expect(calls[0]).toEqual(calls[1]);
+    expect(calls[0]).toEqual({ accountId, propertyId: uuid, options: { suppressNotifications: false } });
+    expect(surgicalStats.upsertedProjections).toBe(1);
+    expect(surgicalStats.recalculatedProperties).toBe(1);
+    expect(surgicalStats.inventoryRowsRead).toBe(1);
+    expect(surgicalStats.projectionRowsRead).toBe(0);
+    expect(surgical.stats.selects.inventory_properties).toBe(1);
+    expect(surgical.stats.rowsRead.inventory_properties).toBe(1);
+    // O full-sweep leu o catálogo inteiro; o cirúrgico leu só o alvo.
+    expect(fullStats.inventoryRowsRead).toBe(2);
+  });
+
+  it('mudança relevante (preço): mesma decisão de isMatchRelevantProjectionChange e mesmo recálculo', async () => {
+    const targetProjection = { ...projectionFor(alphaInv), price_min: 400000, price_max: 400000 };
+    const seed = () =>
+      baseSeed({
+        property_match_projections: [projectionFor(betaInv), targetProjection],
+      });
+    const full = createDb(seed());
+    const surgical = createDb(seed());
+
+    const fullStats = await reconcileInventoryWithProjections(full.db, accountId, { force: true });
+    const surgicalStats = await reconcileInventoryWithProjections(surgical.db, accountId, {
+      rawPropertyId: rawId,
+    });
+
+    const target = (tables: Record<string, Row[]>) =>
+      tables.property_match_projections.find((row) => row.property_id === uuid);
+    expect(target(surgical.tables)).toEqual(target(full.tables));
+    expect(target(surgical.tables)?.price_min).toBe(500000);
+    expect(fullStats.recalculatedProperties).toBe(1);
+    expect(surgicalStats.recalculatedProperties).toBe(1);
+    const calls = recalcCalls();
+    expect(calls).toHaveLength(2);
+    expect(calls[0]).toEqual(calls[1]);
+    expect(calls[0]).toEqual({ accountId, propertyId: uuid, options: { suppressNotifications: false } });
+  });
+
+  it('mudança cosmética (título): atualiza a projeção e NÃO recalcula nos dois caminhos', async () => {
+    const targetProjection = { ...projectionFor(alphaInv), title: 'Alpha (título antigo)' };
+    const seed = () =>
+      baseSeed({ property_match_projections: [projectionFor(betaInv), targetProjection] });
+    const full = createDb(seed());
+    const surgical = createDb(seed());
+
+    const fullStats = await reconcileInventoryWithProjections(full.db, accountId, { force: true });
+    const surgicalStats = await reconcileInventoryWithProjections(surgical.db, accountId, {
+      rawPropertyId: rawId,
+    });
+
+    const target = (tables: Record<string, Row[]>) =>
+      tables.property_match_projections.find((row) => row.property_id === uuid);
+    expect(target(surgical.tables)).toEqual(target(full.tables));
+    expect(target(surgical.tables)?.title).toBe('Alpha');
+    expect(fullStats.recalculatedProperties).toBe(0);
+    expect(surgicalStats.recalculatedProperties).toBe(0);
+    expect(recalcMock).not.toHaveBeenCalled();
+  });
+
+  it('tombstone: desativa só o imóvel alvo e limpa apenas os matches novo dele', async () => {
+    const seed = () =>
+      baseSeed({
+        property_match_projections: [projectionFor(betaInv), projectionFor(alphaInv)],
+        deleted_match_properties: [{ account_id: accountId, property_id: uuid }],
+        lead_property_matches: [
+          { id: 'm-alpha', account_id: accountId, property_id: uuid, lead_id: 'lead-1', match_status: 'novo' },
+          { id: 'm-beta', account_id: accountId, property_id: betaUuid, lead_id: 'lead-1', match_status: 'novo' },
+        ],
+      });
+    const full = createDb(seed());
+    const surgical = createDb(seed());
+
+    const fullStats = await reconcileInventoryWithProjections(full.db, accountId, { force: true });
+    const surgicalStats = await reconcileInventoryWithProjections(surgical.db, accountId, {
+      rawPropertyId: rawId,
+    });
+
+    const statusOf = (tables: Record<string, Row[]>, propertyId: string) =>
+      tables.property_match_projections.find((row) => row.property_id === propertyId)?.status;
+    expect(statusOf(surgical.tables, uuid)).toBe('inativo');
+    expect(statusOf(full.tables, uuid)).toBe('inativo');
+    expect(statusOf(surgical.tables, betaUuid)).toBe('ativo');
+    expect(surgical.tables.lead_property_matches.map((row) => row.id)).toEqual(['m-beta']);
+    expect(fullStats.deactivatedOrphans).toBe(1);
+    expect(surgicalStats.deactivatedOrphans).toBe(1);
+    expect(surgicalStats.inventoryRowsRead).toBe(1);
+  });
+
+  it('imóvel removido do inventário: full e cirúrgico desativam só ele e preservam o restante', async () => {
+    const seed = () =>
+      baseSeed({
+        inventory_properties: [structuredClone(betaInv)],
+        property_match_projections: [projectionFor(betaInv), projectionFor(alphaInv)],
+        lead_property_matches: [
+          { id: 'm-alpha', account_id: accountId, property_id: uuid, lead_id: 'lead-1', match_status: 'novo' },
+          { id: 'm-beta', account_id: accountId, property_id: betaUuid, lead_id: 'lead-1', match_status: 'novo' },
+        ],
+      });
+    const full = createDb(seed());
+    const surgical = createDb(seed());
+
+    const fullStats = await reconcileInventoryWithProjections(full.db, accountId, { force: true });
+    const surgicalStats = await reconcileInventoryWithProjections(surgical.db, accountId, {
+      rawPropertyId: rawId,
+    });
+
+    const statusOf = (tables: Record<string, Row[]>, propertyId: string) =>
+      tables.property_match_projections.find((row) => row.property_id === propertyId)?.status;
+    expect(statusOf(surgical.tables, uuid)).toBe('inativo');
+    expect(statusOf(full.tables, uuid)).toBe('inativo');
+    expect(statusOf(surgical.tables, betaUuid)).toBe('ativo');
+    expect(surgical.tables.lead_property_matches.map((row) => row.id)).toEqual(['m-beta']);
+    expect(fullStats.deactivatedOrphans).toBe(1);
+    expect(surgicalStats.deactivatedOrphans).toBe(1);
+  });
+
+  it('mais de uma linha para o mesmo id: escolhe a do accountId autenticado', async () => {
+    const otherAccountInv = invRow(rawId, { title: 'Alpha de outra conta', price: 111111 }, {
+      account_id: otherAccountId,
+    });
+    const db = createDb(
+      baseSeed({ inventory_properties: [otherAccountInv, structuredClone(alphaInv)] })
+    );
+
+    const stats = await reconcileInventoryWithProjections(db.db, accountId, {
+      rawPropertyId: rawId,
+    });
+
+    const created = db.tables.property_match_projections.find((row) => row.property_id === uuid);
+    expect(stats.upsertedProjections).toBe(1);
+    expect(created?.title).toBe('Alpha');
+    expect(created?.price_min).toBe(500000);
+    expect(db.tables.property_match_projections.some((row) => row.account_id === otherAccountId)).toBe(false);
+  });
+
+  it('modo cirúrgico não consome nem grava o cooldown global (R3)', async () => {
+    const { db } = createDb(baseSeed());
+    resetInventoryReconcileWatermark(accountId);
+
+    const surgical = await reconcileInventoryWithProjections(db, accountId, { rawPropertyId: rawId });
+    expect(surgical.executed).toBe(true);
+
+    // Se o cirúrgico tivesse gravado o watermark, este full-sweep sem force seria pulado.
+    const full = await reconcileInventoryWithProjections(db, accountId, {});
+    expect(full.executed).toBe(true);
+
+    // E o cooldown global continua valendo para o full-sweep logo em seguida.
+    const blocked = await reconcileInventoryWithProjections(db, accountId, {});
+    expect(blocked.executed).toBe(false);
+  });
+});
+
+describe('Rota do túnel — validação estrita e autenticação (R1/R4)', () => {
+  const secret = 'test-tunnel-secret-etapa3';
+
+  function request(body: unknown, options: { token?: string | null; account?: string } = {}) {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (options.token !== null) headers.Authorization = `Bearer ${options.token ?? secret}`;
+    headers['x-account-id'] = options.account || accountId;
+    return new Request('http://localhost/api/tunnel/v1/properties/sync', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(body),
+    });
+  }
+
+  beforeEach(() => {
+    process.env.TUNNEL_API_KEY = secret;
+  });
+
+  it('rejeita sem token e com token errado (401, sem leitura de inventário)', async () => {
+    const { db, stats } = createDb(baseSeed());
+    pushMocks.supabaseAdmin.mockReturnValue(db);
+
+    const semToken = await postTunnelSyncRoute(
+      request({ trigger_reconcile: true, property_id: rawId }, { token: null })
+    );
+    const tokenErrado = await postTunnelSyncRoute(
+      request({ trigger_reconcile: true, property_id: rawId }, { token: 'chave-errada' })
+    );
+
+    expect(semToken.status).toBe(401);
+    expect(tokenErrado.status).toBe(401);
+    expect(stats.selects.inventory_properties || 0).toBe(0);
+  });
+
+  it('rejeita property_id inválido com 400 e zero leitura (sem fallback para full-scan)', async () => {
+    const invalids: unknown[] = [
+      '   ',
+      '',
+      123,
+      true,
+      'dev-1,or(1=1)',
+      'dev-1)(x',
+      'dev-1*',
+      'dev 1',
+      'a'.repeat(129),
+      { id: rawId },
+    ];
+
+    for (const invalid of invalids) {
+      const { db, stats } = createDb(baseSeed());
+      pushMocks.supabaseAdmin.mockReturnValue(db);
+      recalcMock.mockClear();
+
+      const response = await postTunnelSyncRoute(
+        request({ trigger_reconcile: true, property_id: invalid })
+      );
+
+      expect(response.status, JSON.stringify(invalid)).toBe(400);
+      expect(stats.selects.inventory_properties || 0, JSON.stringify(invalid)).toBe(0);
+      expect(stats.selects.contacts || 0).toBe(0);
+      expect(recalcMock).not.toHaveBeenCalled();
+    }
+  });
+
+  it('reconciliação cirúrgica válida responde 200, lê 1 linha e não higieniza contatos', async () => {
+    const { db, stats, tables } = createDb(baseSeed());
+    pushMocks.supabaseAdmin.mockReturnValue(db);
+
+    const response = await postTunnelSyncRoute(
+      request({ trigger_reconcile: true, property_id: `  ${rawId}  ` })
+    );
+    const body = await response.json();
+
+    expect(response.status).toBe(200);
+    expect(body.action).toBe('reconciled');
+    expect(body.mode).toBe('property');
+    expect(body.reconcileStats.inventoryRowsRead).toBe(1);
+    expect(body.reconcileStats.upsertedProjections).toBe(1);
+    expect(stats.selects.inventory_properties).toBe(1);
+    expect(stats.selects.contacts || 0).toBe(0);
+    expect(stats.eqCalls).toContainEqual({
+      table: 'inventory_properties',
+      column: 'property_id',
+      value: rawId,
+    });
+    expect(stats.eqCalls).toContainEqual({
+      table: 'property_match_projections',
+      column: 'account_id',
+      value: accountId,
+    });
+    expect(stats.eqCalls).toContainEqual({
+      table: 'property_match_projections',
+      column: 'property_id',
+      value: uuid,
+    });
+    expect(tables.property_match_projections.some((row) => row.property_id === uuid)).toBe(true);
+  });
+
+  it('trigger_reconcile sem property_id mantém o full-sweep e respeita o cooldown', async () => {
+    const { db } = createDb(baseSeed());
+    pushMocks.supabaseAdmin.mockReturnValue(db);
+    resetInventoryReconcileWatermark(accountId);
+
+    const first = await postTunnelSyncRoute(request({ trigger_reconcile: true }));
+    const firstBody = await first.json();
+    expect(first.status).toBe(200);
+    expect(firstBody.mode).toBe('full');
+    expect(firstBody.reconcileStats.executed).toBe(true);
+
+    const second = await postTunnelSyncRoute(request({ trigger_reconcile: true }));
+    const secondBody = await second.json();
+    expect(second.status).toBe(200);
+    expect(secondBody.reconcileStats.executed).toBe(false);
+  });
+});
+
+describe('validateReconcilePropertyId', () => {
+  it('aceita UUID, dev-<hex> e chaves externas com pontuação segura', () => {
+    expect(validateReconcilePropertyId(uuid)).toBe(uuid);
+    expect(validateReconcilePropertyId('  dev-c7a289bfd98a050a  ')).toBe('dev-c7a289bfd98a050a');
+    expect(validateReconcilePropertyId('imovel:123.abc_-X')).toBe('imovel:123.abc_-X');
+  });
+
+  it('rejeita vazio, tipos não-string, tamanho acima de 128 e metacaracteres PostgREST', () => {
+    for (const invalid of ['', '   ', 123, null, undefined, {}, 'a'.repeat(129), 'x,y', 'x)y', 'x(y', 'x*y', 'x y', 'x/y', 'x\\y', "x'y"]) {
+      expect(validateReconcilePropertyId(invalid), String(invalid)).toBeNull();
+    }
+  });
+});
