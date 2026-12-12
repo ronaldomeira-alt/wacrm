@@ -1,6 +1,18 @@
 import { headers } from 'next/headers';
+import crypto from 'node:crypto';
 import { supabaseAdmin } from '@/lib/push/admin-client';
 import type { SupabaseClient } from '@supabase/supabase-js';
+
+/**
+ * Comparação em tempo constante (R4), com checagem prévia de comprimento:
+ * `timingSafeEqual` lança quando os buffers têm tamanhos diferentes.
+ */
+function tokensMatch(token: string, configuredKey: string): boolean {
+  const provided = Buffer.from(token, 'utf8');
+  const expected = Buffer.from(configuredKey, 'utf8');
+  if (provided.length !== expected.length) return false;
+  return crypto.timingSafeEqual(provided, expected);
+}
 
 export interface TunnelAuthContext {
   db: SupabaseClient;
@@ -27,7 +39,7 @@ export async function authenticateTunnelRequest(request: Request): Promise<Tunne
 
   // Validação estrita e exclusiva de TUNNEL_API_KEY (Fail-Closed)
   // SUPABASE_SERVICE_ROLE_KEY NÃO é aceita como credencial do túnel
-  if (!configuredKey || !token || token !== configuredKey) {
+  if (!configuredKey || !token || !tokensMatch(token, configuredKey)) {
     return null;
   }
 

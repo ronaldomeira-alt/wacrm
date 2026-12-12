@@ -2,7 +2,7 @@ import { NextResponse } from 'next/server';
 import { authenticateTunnelRequest, ensurePropertyUuid } from '@/lib/tunnel/auth';
 import { recalculateMatchesForProperty } from '@/lib/match/service';
 import { isMatchRelevantProjectionChange } from '@/lib/match/change-detection';
-import { reconcileInventoryWithProjections } from '@/lib/match/inventory-reconciler';
+import { reconcileInventoryWithProjections, validateReconcilePropertyId } from '@/lib/match/inventory-reconciler';
 
 function parseNum(val: unknown, fallback: number | null = null): number | null {
   if (typeof val === 'number' && !Number.isNaN(val)) return val;
@@ -35,7 +35,7 @@ export async function POST(request: Request) {
 
   const body = (await request.json().catch(() => null)) as {
     trigger_reconcile?: boolean;
-    property_id?: string;
+    property_id?: unknown;
     code?: string;
     title?: string;
     operation?: 'venda' | 'locacao';
@@ -59,18 +59,47 @@ export async function POST(request: Request) {
   // Modo rápido disparado por rotinas server-side (MCP, importadores, crons) do Meus Imóveis:
   // reconcilia automaticamente qualquer delta gravado em `inventory_properties` sem precisar abrir a UI.
   if (body?.trigger_reconcile === true) {
+    // R1: quando o chamador informa o imóvel, a reconciliação é cirúrgica e estrita.
+    // `property_id` inválido responde 400, nunca cai em full-scan silencioso.
+    if (body.property_id !== undefined && body.property_id !== null) {
+      const rawPropertyId = validateReconcilePropertyId(body.property_id);
+      if (!rawPropertyId) {
+        return NextResponse.json(
+          { error: 'property_id inválido para reconciliação cirúrgica' },
+          { status: 400 }
+        );
+      }
+
+      const reconcileStats = await reconcileInventoryWithProjections(ctx.db, ctx.accountId, {
+        rawPropertyId,
+      });
+      return NextResponse.json({
+        success: true,
+        action: 'reconciled',
+        mode: 'property',
+        reconcileStats,
+      });
+    }
+
+    // R3: sem property_id, mantém o full-sweep de compatibilidade respeitando o cooldown.
     const reconcileStats = await reconcileInventoryWithProjections(ctx.db, ctx.accountId, {
-      force: true,
+      force: false,
       maxPropertiesToRecalculate: 25,
     });
     return NextResponse.json({
       success: true,
       action: 'reconciled',
+      mode: 'full',
       reconcileStats,
     });
   }
 
-  if (!body?.property_id || !body?.title || !body?.neighborhood) {
+  if (
+    typeof body?.property_id !== 'string' ||
+    !body.property_id ||
+    !body?.title ||
+    !body?.neighborhood
+  ) {
     return NextResponse.json(
       { error: 'property_id, title e neighborhood são obrigatórios' },
       { status: 400 }

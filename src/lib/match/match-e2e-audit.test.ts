@@ -1013,6 +1013,7 @@ describe('Auditoria End-to-End do Módulo Match — WACRM + Meus Imóveis', () =
         },
         body: JSON.stringify({
           trigger_reconcile: true,
+          property_id: 'mcp-live-prop-99',
           source: 'mcp:upsert_empreendimento',
         }),
       });
