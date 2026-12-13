@@ -11,6 +11,7 @@ import {
 } from './types';
 import { HANDOFF_SENTINEL, aiRequestTimeoutMs } from './defaults';
 import { executeAiInference } from './provider-manager';
+import { readApprovedRental } from './approved-rental';
 import { retrievePropertyKnowledge } from './knowledge';
 import { latestUserMessage } from './query';
 import { getLeadContext, type FormattedLeadContext } from './lead-context';
@@ -1008,7 +1009,13 @@ export async function executeConversationalTurn(
   // Every knowledge/memory group is named here once and reused verbatim
   // by the security guard below (§8a-3) — the guard must see EXACTLY
   // what the prompt saw, never a re-derived approximation of it.
-  const propertyKnowledgeChunks = propertyId ? knowledgeResult.propertyChunks : [];
+  const localFacts = await readApprovedRental(db, accountId, propertyInfo, propertyStyleInstructions)
+    .catch(() => null);
+  const officialSummary = localFacts ? '[Origem: Ficha Técnica]\n' + localFacts.facts : null;
+  const turnKnowledge = officialSummary ? [officialSummary, ...knowledgeResult.allChunks] : knowledgeResult.allChunks;
+  const propertyKnowledgeChunks = officialSummary
+    ? [officialSummary, ...knowledgeResult.propertyChunks]
+    : propertyId ? knowledgeResult.propertyChunks : [];
   const globalKnowledgeChunks = knowledgeResult.globalChunks;
   const styleMemoriesText = formatMemoriesForPrompt(scopedMemories.style, agentNameById);
   const globalMemoriesText = formatMemoriesForPrompt(scopedMemories.global, agentNameById);
@@ -1235,6 +1242,9 @@ export async function executeConversationalTurn(
     .filter((c) => c.sourceType === 'pdf_book')
     .map((c) => c.content);
 
+  // A confirmação usa a mesma linha oficial mostrada ao modelo, nunca o criativo.
+  if (localFacts) officialPriceKnowledgeTexts.push(localFacts.rent);
+
   const allKnowledgeAndMemoryTexts = [
     ...propertyKnowledgeChunks,
     ...globalKnowledgeChunks,
@@ -1303,8 +1313,8 @@ export async function executeConversationalTurn(
     fallbackUsed: rawResult.fallbackUsed,
     latencyMs: rawResult.latencyMs,
     attemptCount: rawResult.attemptCount,
-    retrievedKnowledgeCount: knowledgeResult.allChunks.length,
-    retrievedKnowledge: knowledgeResult.allChunks,
+    retrievedKnowledgeCount: turnKnowledge.length,
+    retrievedKnowledge: turnKnowledge,
     systemPrompt,
     propertyInfo,
     availableMedia,
