@@ -9,12 +9,15 @@
 
 export type TagConfidence = 'low' | 'medium' | 'high';
 export type TagAction = 'add' | 'remove';
+export type CommercialOperation = 'venda' | 'locacao' | 'indefinido';
 
 /** Current-state structured summary — see BLOCO 2/4 spec section 15.
  *  Replaced wholesale on every run (never appended to): the model is
  *  given the previous summary as input and returns the next full
  *  state, so a retracted preference naturally drops out. */
 export interface LeadSummary {
+  /** Modalidade comercial atual: venda (compra), locacao (aluguel) ou indefinido. */
+  operation?: CommercialOperation;
   /** Finalidade: e.g. ["investimento", "moradia"]. */
   purpose: string[];
   /** Tipo de imóvel: e.g. ["flat"]. */
@@ -76,6 +79,7 @@ export interface LeadAnalysisResult {
 
 export function emptyLeadSummary(): LeadSummary {
   return {
+    operation: 'indefinido',
     purpose: [],
     property_type: [],
     location: [],
@@ -115,9 +119,24 @@ function nullableString(v: unknown): string | null {
   return typeof v === 'string' && v.trim() ? v.trim() : null;
 }
 
+function sanitizeOperation(v: unknown): CommercialOperation {
+  if (typeof v !== 'string') return 'indefinido';
+  const norm = v
+    .trim()
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+  if (norm === 'venda' || norm === 'compra' || norm === 'sale') return 'venda';
+  if (norm === 'locacao' || norm === 'aluguel' || norm === 'alugar' || norm === 'rent' || norm === 'rental') {
+    return 'locacao';
+  }
+  return 'indefinido';
+}
+
 function sanitizeSummary(v: unknown): LeadSummary {
   const o = (v && typeof v === 'object' ? v : {}) as Record<string, unknown>;
   return {
+    operation: sanitizeOperation(o.operation),
     purpose: stringArray(o.purpose),
     property_type: stringArray(o.property_type),
     location: stringArray(o.location),

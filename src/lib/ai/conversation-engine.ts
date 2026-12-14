@@ -13,7 +13,7 @@ import { HANDOFF_SENTINEL, aiRequestTimeoutMs } from './defaults';
 import { executeAiInference } from './provider-manager';
 import { readApprovedRental } from './approved-rental';
 import { retrievePropertyKnowledge } from './knowledge';
-import { latestUserMessage } from './query';
+import { latestUserTurnText } from './query';
 import { getLeadContext, type FormattedLeadContext } from './lead-context';
 import {
   getBusinessHoursContext,
@@ -119,6 +119,8 @@ const HANDOFF_TEXT_PATTERNS: RegExp[] = [
   /(?:vou\s+pedir\s+pra\s+nossa\s+equipe|vou\s+pedir\s+para\s+a\s+equipe)/i,
   /(?:vou\s+direcionar\s+pra\s+nossa\s+equipe)/i,
   /(?:nossa\s+equipe\s+(?:pode|vai)\s+te\s+passar\s+essas\s+informa[cç][oõ]es)/i,
+  /(?:nossa\s+equipe\s+(?:vai|ir[aá])\s+(?:verificar|buscar|olhar|checar|levantar)\s+(?:outras?\s+op[cç][oõ]es|op[cç][oõ]es|alternativas|im[oó]veis))/i,
+  /(?:vou\s+(?:j[aá]\s+)?(?:encaminhar|passar|levar)\s+(?:essas?\s+informa[cç][oõ]es|sua\s+busca|seu\s+perfil|seu\s+pedido|essa\s+demanda)\s+(?:para|pra)\s+(?:a\s+)?nossa\s+equipe)/i,
   /(?:nossa\s+equipe\s+já\s+vai\s+te\s+atender)/i,
   /(?:nossa\s+equipe\s+já\s+assume)/i,
 ];
@@ -137,6 +139,16 @@ export function isHandoffDeclaredInText(text: string): boolean {
  */
 export function inferBoundaryTypeFromText(responseText: string, userMessage?: string): BoundaryType {
   const combined = `${userMessage || ''} ${responseText || ''}`.toLowerCase();
+
+  // Check incompatible_demand before generic price/commercial_decision when the handoff is explicitly
+  // about finding alternative options aligned to a different property profile/need.
+  if (
+    /(?:outras?\s+op[cç][oõ]es|alternativas?\s+(?:mais\s+alinhad|compat[ií]ve)|n[aã]o\s+[eé]\s+(?:bem\s+)?o\s+que\s+(?:voc[eê]\s+)?procura|op[cç][oõ]es\s+de\s+(?:apartamento|casa|loca[cç][aã]o|aluguel|im[oó]vel\s+pronto|lan[cç]amento|2\s+quartos|3\s+quartos)|outro\s+(?:perfil|bairro|tipo\s+de\s+im[oó]vel)|dentro\s+dessa\s+faixa\s+de\s+valor|verificar\s+(?:quais\s+)?op[cç][oõ]es)/i.test(
+      combined,
+    )
+  ) {
+    return 'incompatible_demand';
+  }
 
   if (/pre[çc]o|valor|quanto\s+custa|tabela|investimento|desconto/i.test(combined)) {
     return 'price';
@@ -955,8 +967,8 @@ export async function executeConversationalTurn(
     leadContext = await getLeadContext(db, accountId, contactId);
   }
 
-  // 4. Retrieve isolated RAG Knowledge
-  const lastUserMsg = latestUserMessage(messages);
+  // 4. Retrieve isolated RAG Knowledge using the consolidated active customer turn
+  const lastUserMsg = latestUserTurnText(messages);
   const rawKnowledge = await retrievePropertyKnowledge(
     db,
     accountId,

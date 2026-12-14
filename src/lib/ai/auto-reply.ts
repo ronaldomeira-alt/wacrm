@@ -11,7 +11,103 @@ import { engineSendMedia, engineSendText } from '@/lib/flows/meta-send'
 import { checkRateLimit, RATE_LIMITS } from '@/lib/rate-limit'
 import { sendPushToAccount } from '@/lib/push/send'
 import { resolvePropertyForConversation } from './property-resolution'
+import { latestUserTurnText } from './query'
 import type { CtwaReferral } from '@/lib/whatsapp/ctwa-referral'
+
+const MAX_MID_TURN_REEVALUATIONS = 2
+const MAX_HANDOFF_SUMMARY_CHARS = 2000
+
+async function fetchRecentCustomerMessageIds(
+  db: ReturnType<typeof supabaseAdmin>,
+  conversationId: string,
+  limit = 30,
+): Promise<string[]> {
+  try {
+    const { data, error } = await db
+      .from('messages')
+      .select('id')
+      .eq('conversation_id', conversationId)
+      .eq('sender_type', 'customer')
+      .order('created_at', { ascending: false })
+      .limit(limit)
+
+    if (error || !Array.isArray(data)) return []
+    return (data as Array<{ id?: unknown }>)
+      .map((row) => (typeof row.id === 'string' && row.id.trim() ? row.id.trim() : null))
+      .filter((id): id is string => id !== null)
+  } catch {
+    return []
+  }
+}
+
+/**
+ * Safely appends new customer information received while a conversation is
+ * waiting in `pending_human` without reactivating Clara, overwriting prior
+ * handoff notes, or duplicating content.
+ */
+async function appendPostHandoffCustomerUpdate(
+  db: ReturnType<typeof supabaseAdmin>,
+  conversationId: string,
+  existingSummary: string | null | undefined,
+  inboundMessageId?: string,
+): Promise<void> {
+  try {
+    let text: string | null = null
+    if (inboundMessageId) {
+      const { data } = await db
+        .from('messages')
+        .select('content_text, transcript_text')
+        .eq('id', inboundMessageId)
+        .eq('conversation_id', conversationId)
+        .maybeSingle()
+      const row = data as { content_text?: string | null; transcript_text?: string | null } | null
+      text = (row?.transcript_text || row?.content_text || '').trim() || null
+    }
+
+    if (!text) {
+      const { data } = await db
+        .from('messages')
+        .select('content_text, transcript_text')
+        .eq('conversation_id', conversationId)
+        .eq('sender_type', 'customer')
+        .order('created_at', { ascending: false })
+        .limit(1)
+      const row = Array.isArray(data)
+        ? (data[0] as { content_text?: string | null; transcript_text?: string | null } | undefined)
+        : undefined
+      text = (row?.transcript_text || row?.content_text || '').trim() || null
+    }
+
+    if (!text) return
+
+    const sanitized = text.replace(/\s+/g, ' ').slice(0, 300)
+    const base = (existingSummary ?? '').trim()
+    const entry = `[Atualização pós-encaminhamento]: ${sanitized}`
+
+    // Idempotency / anti-duplication guard
+    if (base.includes(entry) || base.includes(sanitized)) return
+
+    const combined = base ? `${base}\n${entry}` : entry
+    if (combined.length > MAX_HANDOFF_SUMMARY_CHARS) {
+      // Preserve the original handoff header/summary and keep the latest updates bounded
+      const allowedExtra = Math.max(0, MAX_HANDOFF_SUMMARY_CHARS - base.length - 1)
+      if (allowedExtra < 40) return
+      const truncated = `${base}\n${entry.slice(0, allowedExtra - 1)}…`
+      await db
+        .from('conversations')
+        .update({ ai_handoff_summary: truncated })
+        .eq('id', conversationId)
+      return
+    }
+
+    await db
+      .from('conversations')
+      .update({ ai_handoff_summary: combined })
+      .eq('id', conversationId)
+  } catch (err) {
+    console.warn('[ai auto-reply] failed to append post-handoff customer update:', err)
+  }
+}
 
 export interface DispatchArgs {
   /** Tenancy key — drives config, contact, and whatsapp_config lookups. */
@@ -72,15 +168,25 @@ export async function dispatchInboundToAiReply(
     // 2. FAST CONVERSATION STATE GATES
     const { data: initialConv, error: convErr } = await db
       .from('conversations')
-      .select('id, assigned_agent_id, ai_autoreply_disabled, ai_reply_count, property_id, ai_transfer_status, ctwa_referral, ai_reactivation_status')
+      .select('id, assigned_agent_id, ai_autoreply_disabled, ai_reply_count, property_id, ai_transfer_status, ai_handoff_summary, ctwa_referral, ai_reactivation_status')
       .eq('id', conversationId)
       .maybeSingle()
 
     if (convErr || !initialConv) return
     if (initialConv.assigned_agent_id) return // A human agent owns this thread
-    if (initialConv.ai_autoreply_disabled) return // Human takeover or handed off
-    if (initialConv.ai_transfer_status === 'pending_human' || initialConv.ai_transfer_status === 'transferred') {
+    if (initialConv.ai_transfer_status === 'pending_human') {
+      // Preserve new customer details sent after handoff without reactivating Clara
+      await appendPostHandoffCustomerUpdate(
+        db,
+        conversationId,
+        (initialConv as { ai_handoff_summary?: string | null }).ai_handoff_summary,
+        inboundMessageId,
+      )
       return // Handoff waiting for human response
+    }
+    if (initialConv.ai_autoreply_disabled) return // Human takeover or handed off
+    if (initialConv.ai_transfer_status === 'transferred') {
+      return // Already transferred to human
     }
 
     const limitA = typeof config.safetyMessageLimit === 'number' && config.safetyMessageLimit > 0 ? config.safetyMessageLimit : Infinity
@@ -99,13 +205,28 @@ export async function dispatchInboundToAiReply(
       .update(convUpdatePayload)
       .eq('id', conversationId)
 
-    // 3. DEBOUNCE / TURN AGGREGATION WINDOW
-    // If the customer is typing multiple sequential messages (e.g. "Mais informações", "Fotos", "Preço?"),
-    // wait a short window so all messages can arrive and be answered in ONE single consolidated turn.
+    // 3. DEBOUNCE / TURN AGGREGATION WINDOW (identity-based + clock backstop)
+    // If the customer is typing multiple sequential messages (e.g. "Quero um apartamento.", "2 quartos."),
+    // wait a short window (default 2500ms) so all messages arrive and are answered in ONE consolidated turn.
+    // Uses persisted customer message IDs rather than relying solely on Meta's integer-second `created_at`
+    // vs local server wall-clock, preventing missed bursts sent in the same second or with Meta transit delay.
     if (debounceDelay > 0) {
+      const baselineCustomerIds = new Set(await fetchRecentCustomerMessageIds(db, conversationId))
+      if (inboundMessageId) baselineCustomerIds.add(inboundMessageId)
+
       await new Promise((resolve) => setTimeout(resolve, debounceDelay))
 
-      // Check if a newer customer message arrived in this conversation during the wait window
+      const postDebounceCustomerIds = await fetchRecentCustomerMessageIds(db, conversationId)
+      const unseenById = postDebounceCustomerIds.filter((id) => !baselineCustomerIds.has(id))
+
+      if (unseenById.length > 0) {
+        console.log(
+          `[ai auto-reply] Debounced (by id): newer customer message (${unseenById[0]}) arrived in conv ${conversationId}. Yielding to the newest message's execution.`,
+        )
+        return
+      }
+
+      // Clock-based backstop for environments/mocks where only timestamp queries are stubbed
       const { data: newerCustomerMsgs } = await db
         .from('messages')
         .select('id, created_at')
@@ -116,10 +237,13 @@ export async function dispatchInboundToAiReply(
         .limit(1)
 
       if (newerCustomerMsgs && newerCustomerMsgs.length > 0) {
-        console.log(
-          `[ai auto-reply] Debounced: newer customer message (${newerCustomerMsgs[0].id}) arrived in conv ${conversationId}. Yielding to the newest message's execution.`,
-        )
-        return
+        const newerId = (newerCustomerMsgs[0] as { id?: string }).id
+        if (!newerId || !baselineCustomerIds.has(newerId)) {
+          console.log(
+            `[ai auto-reply] Debounced: newer customer message (${newerId ?? 'unknown'}) arrived in conv ${conversationId}. Yielding to the newest message's execution.`,
+          )
+          return
+        }
       }
     }
 
@@ -136,7 +260,16 @@ export async function dispatchInboundToAiReply(
     }
 
     if (!lease) {
-      console.log(`[ai auto-reply] Conversation ${conversationId} is currently locked by another active run. Skipping.`)
+      console.log(
+        `[ai auto-reply] Conversation ${conversationId} is currently locked by another active run. Enqueueing recovery safeguard to prevent silent drop.`,
+      )
+      await enqueueAiReplyRecovery(db, {
+        accountId,
+        conversationId,
+        inboundMessageId: inboundMessageId ?? null,
+        errorCode: 'lock_contention',
+        errorReason: 'Lock ativo durante chegada de nova mensagem; enfileirado para continuidade caso não seja absorvida pelo turno em curso.',
+      })
       return
     }
 
@@ -160,6 +293,13 @@ export async function dispatchInboundToAiReply(
         return
       }
 
+      // Capture persisted customer message IDs & start timestamp BEFORE reading context
+      // and resolving the property so there is zero blind gap between context assembly
+      // and LLM inference.
+      const executionStartTimestamp = new Date().toISOString()
+      const turnCustomerIds = new Set(await fetchRecentCustomerMessageIds(db, conversationId))
+      if (inboundMessageId) turnCustomerIds.add(inboundMessageId)
+
       let messages = await buildConversationContext(db, conversationId)
       if (messages.length === 0) return
 
@@ -171,35 +311,33 @@ export async function dispatchInboundToAiReply(
       }
 
       // 6. PROPERTY RESOLUTION & STICKINESS
-      const firstUserMsg = messages.find((m) => m.role === 'user')?.content || null
-      const latestUserMsg = lastMessage.content || null
-      const allUserMsgs = messages.filter((m) => m.role === 'user').map((m) => m.content)
-
-      const resolution = await resolvePropertyForConversation({
-        db,
-        accountId,
-        conversationId,
-        currentPropertyId: conv.property_id || null,
-        referral: (conv.ctwa_referral as unknown as CtwaReferral) || null,
-        firstUserMessage: firstUserMsg,
-        latestUserMessage: latestUserMsg,
-        userMessages: allUserMsgs,
-      })
-
       let effectivePropertyId = conv.property_id || null
-      if (resolution.propertyId && resolution.propertyId !== conv.property_id) {
-        effectivePropertyId = resolution.propertyId
-        await db
-          .from('conversations')
-          .update({ property_id: effectivePropertyId })
-          .eq('id', conversationId)
-      } else if (!effectivePropertyId && resolution.propertyId) {
-        effectivePropertyId = resolution.propertyId
-        await db
-          .from('conversations')
-          .update({ property_id: effectivePropertyId })
-          .eq('id', conversationId)
+      const resolveAndPersistProperty = async (currentMessages: typeof messages) => {
+        const firstUserMsg = currentMessages.find((m) => m.role === 'user')?.content || null
+        const latestTurnMsg = latestUserTurnText(currentMessages) || null
+        const allUserMsgs = currentMessages.filter((m) => m.role === 'user').map((m) => m.content)
+
+        const resolution = await resolvePropertyForConversation({
+          db,
+          accountId,
+          conversationId,
+          currentPropertyId: effectivePropertyId,
+          referral: (conv.ctwa_referral as unknown as CtwaReferral) || null,
+          firstUserMessage: firstUserMsg,
+          latestUserMessage: latestTurnMsg,
+          userMessages: allUserMsgs,
+        })
+
+        if (resolution.propertyId && resolution.propertyId !== effectivePropertyId) {
+          effectivePropertyId = resolution.propertyId
+          await db
+            .from('conversations')
+            .update({ property_id: effectivePropertyId })
+            .eq('id', conversationId)
+        }
       }
+
+      await resolveAndPersistProperty(messages)
 
       // 7. ACCOUNT RATE LIMIT
       const acctLimit = checkRateLimit(
@@ -211,8 +349,7 @@ export async function dispatchInboundToAiReply(
         return
       }
 
-      // 8. EXECUTE CONVERSATIONAL TURN
-      const executionStartTimestamp = new Date().toISOString()
+      // 8. EXECUTE CONVERSATIONAL TURN WITH STALE-REPLY RE-EVALUATION LOOP
       console.log(
         `[ai auto-reply] Starting turn: conv=${conversationId}, msgs=${messages.length}, prop=${effectivePropertyId || 'none'}, inboundMsg=${inboundMessageId || 'none'}`,
       )
@@ -229,37 +366,78 @@ export async function dispatchInboundToAiReply(
         signal: lease.abortController.signal,
       })
 
-      // 9. JUST-IN-TIME RACE CONDITION & RECENT MESSAGES CHECK
-      // Check if human agent took over or sent a message during LLM generation
-      const { data: recentHumanMsgs } = await db
-        .from('messages')
-        .select('id')
-        .eq('conversation_id', conversationId)
-        .eq('sender_type', 'agent')
-        .gte('created_at', executionStartTimestamp)
-        .limit(1)
+      // 9. JUST-IN-TIME RACE CONDITION & FRESHNESS CHECK (identity-based + clock backstop)
+      for (let reeval = 0; reeval <= MAX_MID_TURN_REEVALUATIONS; reeval++) {
+        // Check if human agent took over or sent a message during LLM generation
+        const { data: recentHumanMsgs } = await db
+          .from('messages')
+          .select('id')
+          .eq('conversation_id', conversationId)
+          .eq('sender_type', 'agent')
+          .gte('created_at', executionStartTimestamp)
+          .limit(1)
 
-      if (recentHumanMsgs && recentHumanMsgs.length > 0) {
+        if (recentHumanMsgs && recentHumanMsgs.length > 0) {
+          console.log(
+            `[ai auto-reply] ABORTING send for conv ${conversationId}: human agent sent a message during generation.`,
+          )
+          return
+        }
+
+        // Detect any newly persisted customer message by ID (clock-independent)
+        const latestCustomerIds = await fetchRecentCustomerMessageIds(db, conversationId)
+        const unseenIds = latestCustomerIds.filter((id) => !turnCustomerIds.has(id))
+
+        // Clock-based backstop for legacy mocks that only stub `.gt('created_at', ...)`
+        let unseenLegacyId: string | null = null
+        if (unseenIds.length === 0) {
+          const { data: midGenerationCustomerMsgs } = await db
+            .from('messages')
+            .select('id')
+            .eq('conversation_id', conversationId)
+            .eq('sender_type', 'customer')
+            .gt('created_at', executionStartTimestamp)
+            .limit(1)
+          const legacyRow = Array.isArray(midGenerationCustomerMsgs)
+            ? (midGenerationCustomerMsgs[0] as { id?: string } | undefined)
+            : undefined
+          if (legacyRow?.id && !turnCustomerIds.has(legacyRow.id)) {
+            unseenLegacyId = legacyRow.id
+          }
+        }
+
+        const hasNewCustomerMessage = unseenIds.length > 0 || unseenLegacyId !== null
+        if (!hasNewCustomerMessage) break
+
+        const newestUnseenId = unseenIds[0] ?? unseenLegacyId
+        if (reeval >= MAX_MID_TURN_REEVALUATIONS) {
+          console.log(
+            `[ai auto-reply] Max re-evaluations (${MAX_MID_TURN_REEVALUATIONS}) reached with unseen customer message (${newestUnseenId}) in conv ${conversationId}. Discarding stale reply and enqueueing recovery.`,
+          )
+          await enqueueAiReplyRecovery(db, {
+            accountId,
+            conversationId,
+            inboundMessageId: newestUnseenId ?? inboundMessageId ?? null,
+            errorCode: 'mid_turn_reeval_limit',
+            errorReason: 'Novas mensagens consecutivas chegaram durante reavaliação; reagendado para resposta consolidada.',
+          })
+          return
+        }
+
         console.log(
-          `[ai auto-reply] ABORTING send for conv ${conversationId}: human agent sent a message during generation.`,
+          `[ai auto-reply] Customer sent additional message (${newestUnseenId}) during generation in conv ${conversationId}. Discarding stale reply and re-evaluating (${reeval + 1}/${MAX_MID_TURN_REEVALUATIONS}).`,
         )
-        return
-      }
+        for (const id of latestCustomerIds) turnCustomerIds.add(id)
+        if (unseenLegacyId) turnCustomerIds.add(unseenLegacyId)
 
-      // Check if the customer sent additional messages WHILE the LLM was generating
-      const { data: midGenerationCustomerMsgs } = await db
-        .from('messages')
-        .select('id')
-        .eq('conversation_id', conversationId)
-        .eq('sender_type', 'customer')
-        .gt('created_at', executionStartTimestamp)
-        .limit(1)
-
-      if (midGenerationCustomerMsgs && midGenerationCustomerMsgs.length > 0) {
-        console.log(
-          `[ai auto-reply] Customer sent additional message during generation in conv ${conversationId}. Re-evaluating turn with updated messages.`,
-        )
         messages = await buildConversationContext(db, conversationId)
+        const freshLast = messages[messages.length - 1]
+        if (!freshLast || freshLast.role !== 'user') {
+          console.log(`[ai auto-reply] Thread no longer ends with customer message after refresh in conv ${conversationId}. Aborting.`)
+          return
+        }
+
+        await resolveAndPersistProperty(messages)
         turnResult = await executeConversationalTurn({
           db,
           accountId,
@@ -344,7 +522,22 @@ export async function dispatchInboundToAiReply(
         console.warn(`[ai auto-reply] Could not claim reply slot for conv ${conversationId}`)
       }
 
-      await cancelPendingReplyRecovery(db, conversationId, 'completed')
+      // Residual-window check: if a brand-new customer message arrived during the
+      // external Meta send call and this turn did not hand off, keep recovery active
+      // for that unseen message instead of cancelling it.
+      const postSendCustomerIds = await fetchRecentCustomerMessageIds(db, conversationId)
+      const residualUnseenIds = postSendCustomerIds.filter((id) => !turnCustomerIds.has(id))
+      if (residualUnseenIds.length > 0 && !(turnResult.handoff || turnResult.decision?.transfer_required)) {
+        await enqueueAiReplyRecovery(db, {
+          accountId,
+          conversationId,
+          inboundMessageId: residualUnseenIds[0],
+          errorCode: 'residual_window_message',
+          errorReason: 'Nova mensagem do cliente chegou durante o envio externo à Meta; enfileirada para continuidade.',
+        })
+      } else {
+        await cancelPendingReplyRecovery(db, conversationId, 'completed')
+      }
 
       const mediaItems = turnResult.validatedMediaToSend || []
       if (mediaItems.length > 0) {

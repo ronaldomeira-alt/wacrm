@@ -339,9 +339,9 @@ describe('FASE 3 — Qualidade Conversacional e Refinamento de Comportamento', (
     expect(prompt).toContain('Boa escolha de região');
     expect(prompt).toContain('NUNCA crie um "degradê" de elogios');
 
-    // Flexible commercial direction (~80% questions, ~20% confident affirmations/handoff)
+    // Flexible commercial direction (contextual, no 80% statistical target)
     expect(prompt).toContain('DIRECIONAMENTO COMERCIAL FLEXÍVEL');
-    expect(prompt).toContain('aproximadamente 80% das respostas');
+    expect(prompt).not.toContain('80%');
     expect(prompt).toContain('Não torne a pergunta uma obrigação mecânica de 100%');
 
     // Lead preservation

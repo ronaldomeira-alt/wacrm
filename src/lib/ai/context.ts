@@ -52,3 +52,32 @@ export async function buildConversationContext(
       content: r.text,
     }))
 }
+
+/**
+ * Returns the persisted database IDs of the most recent customer messages
+ * in a conversation. Used by `auto-reply.ts` to detect newly persisted
+ * customer bursts by identity rather than comparing Meta's integer-second
+ * `messages.created_at` against the server's wall clock.
+ */
+export async function loadRecentCustomerMessageIds(
+  db: SupabaseClient,
+  conversationId: string,
+  limit: number = 30,
+): Promise<string[]> {
+  try {
+    const { data, error } = await db
+      .from('messages')
+      .select('id')
+      .eq('conversation_id', conversationId)
+      .eq('sender_type', 'customer')
+      .order('created_at', { ascending: false })
+      .limit(limit)
+
+    if (error || !Array.isArray(data)) return []
+    return (data as Array<{ id?: unknown }>)
+      .map((row) => (typeof row.id === 'string' && row.id.trim() ? row.id.trim() : null))
+      .filter((id): id is string => id !== null)
+  } catch {
+    return []
+  }
+}

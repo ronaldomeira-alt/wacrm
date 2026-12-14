@@ -65,6 +65,11 @@ export async function getLeadContext(
     const knownFacts: string[] = [];
 
     if (summary) {
+      if (summary.operation === 'locacao') {
+        knownFacts.push('Modalidade comercial confirmada: Locação/Aluguel');
+      } else if (summary.operation === 'venda') {
+        knownFacts.push('Modalidade comercial confirmada: Compra/Venda');
+      }
       if (summary.purpose && summary.purpose.length > 0) {
         knownFacts.push(`Finalidade declarada: ${summary.purpose.join(', ')}`);
       }
@@ -110,7 +115,7 @@ export async function getLeadContext(
     const promptExcerpts = knownFacts.length > 0
       ? `INFORMAÇÕES JÁ EXTRAÍDAS E CONFIRMADAS SOBRE ESTE CLIENTE (${contactName}):\n- ` +
         knownFacts.join('\n- ') +
-        '\n\nIMPORTANTE: O cliente JÁ informou os pontos acima. NÃO pergunte novamente o que já consta nesta lista (como orçamento, finalidade ou localização) a menos que o cliente mude de ideia ou o contexto exija esclarecimento natural.'
+        '\n\nIMPORTANTE: O cliente JÁ informou os pontos acima. NÃO pergunte novamente o que já consta nesta lista (como modalidade, quartos, orçamento, finalidade ou localização) — porém, se as mensagens mais recentes da conversa contradisserem ou atualizarem qualquer item acima, a mensagem mais recente do cliente SEMPRE prevalece.'
       : '';
 
     return {
