@@ -6,9 +6,11 @@ import { executeConversationalTurn } from './conversation-engine'
 import { acquireConversationLeaseWithHeartbeat, type ConversationLease } from './lease-heartbeat'
 import { AiOutboundAmbiguousError, isUnknownSendOutcome } from './outbound-idempotency'
 import { resolvePropertyForConversation } from './property-resolution'
+import { latestUserTurnText } from './query'
 import type { AiProvider } from './types'
 import { logAiUsage } from './usage'
 import { engineSendMedia, engineSendText } from '@/lib/flows/meta-send'
+import { sendPushToAccount } from '@/lib/push/send'
 import type { CtwaReferral } from '@/lib/whatsapp/ctwa-referral'
 import { getConversationSessionStatus } from '@/lib/whatsapp/session-window'
 
@@ -32,6 +34,8 @@ export async function enqueueAiReplyRecovery(
     inboundMessageId?: string | null
     errorCode?: string | null
     errorReason?: string | null
+    /** Optional override for first-attempt delay (e.g. 5s for lock/burst recovery). */
+    delaySeconds?: number
   },
 ): Promise<void> {
   try {
@@ -43,6 +47,13 @@ export async function enqueueAiReplyRecovery(
       .maybeSingle()
 
     const now = new Date().toISOString()
+    const computeScheduledAt = (attempts: number): string => {
+      if (typeof args.delaySeconds === 'number' && Number.isFinite(args.delaySeconds) && args.delaySeconds >= 0 && attempts === 0) {
+        return new Date(Date.now() + args.delaySeconds * 1000).toISOString()
+      }
+      return computeNextAttemptAt(attempts)
+    }
+
     if (existing) {
       await db
         .from('ai_reply_queue')
@@ -50,7 +61,7 @@ export async function enqueueAiReplyRecovery(
           inbound_message_id: args.inboundMessageId ?? undefined,
           last_error_code: args.errorCode ?? null,
           last_error: args.errorReason ? args.errorReason.slice(0, 500) : null,
-          next_attempt_at: computeNextAttemptAt(Number(existing.attempts ?? 0)),
+          next_attempt_at: computeScheduledAt(Number(existing.attempts ?? 0)),
           updated_at: now,
         })
         .eq('id', existing.id)
@@ -65,7 +76,7 @@ export async function enqueueAiReplyRecovery(
       status: 'pending',
       attempts: 0,
       max_attempts: BACKOFF_SECONDS.length,
-      next_attempt_at: computeNextAttemptAt(0),
+      next_attempt_at: computeScheduledAt(0),
       last_error_code: args.errorCode ?? null,
       last_error: args.errorReason ? args.errorReason.slice(0, 500) : null,
     })
@@ -263,7 +274,7 @@ export async function processAiReplyQueue(
         currentPropertyId: conv.property_id || null,
         referral: (conv.ctwa_referral as unknown as CtwaReferral) || null,
         firstUserMessage: allUserMsgs[0] ?? '',
-        latestUserMessage: allUserMsgs[allUserMsgs.length - 1] ?? '',
+        latestUserMessage: latestUserTurnText(messages) || (allUserMsgs[allUserMsgs.length - 1] ?? ''),
         userMessages: allUserMsgs,
       })
       const propertyId = resolution.propertyId ?? conv.property_id ?? null
@@ -374,10 +385,53 @@ export async function processAiReplyQueue(
         max_replies: config.autoReplyMaxPerConversation || 10,
       })
 
-      await db
-        .from('conversations')
-        .update({ ai_last_turn_processed_at: new Date().toISOString() })
-        .eq('id', job.conversation_id)
+      if (turnResult.handoff || turnResult.decision?.transfer_required) {
+        const boundary = turnResult.decision?.boundary_type || 'commercial_decision'
+        const reason = turnResult.decision?.reason || 'Fronteira atingida'
+        const summary = turnResult.decision?.context_summary || 'Atendimento transferido'
+        const action = turnResult.decision?.suggested_next_action || 'Dar continuidade ao atendimento'
+        const note = [
+          `[TRANSFERÊNCIA PELA IA]`,
+          `Fronteira: ${boundary}`,
+          `Motivo: ${reason}`,
+          `Resumo: ${summary}`,
+          `Próxima Ação Sugerida: ${action}`,
+        ].join('\n')
+
+        const convUpdate: Record<string, unknown> = {
+          ai_autoreply_disabled: true,
+          ai_transfer_status: 'pending_human',
+          ai_transfer_reason: reason,
+          ai_transfer_boundary_type: boundary,
+          ai_transfer_at: new Date().toISOString(),
+          ai_handoff_summary: note,
+          ai_last_turn_processed_at: new Date().toISOString(),
+        }
+        if (config.handoffAgentId && !conv.assigned_agent_id) {
+          convUpdate.assigned_agent_id = config.handoffAgentId
+        }
+        await db.from('conversations').update(convUpdate).eq('id', job.conversation_id)
+
+        const { data: contact } = await db
+          .from('contacts')
+          .select('name')
+          .eq('id', conv.contact_id)
+          .maybeSingle()
+        const contactName = contact?.name || 'Novo Lead'
+        void sendPushToAccount(job.account_id, {
+          title: `🚨 Lead precisa da sua atenção: ${contactName}`,
+          body: `${reason}. Resumo: ${summary}`,
+          url: `/inbox?conversationId=${job.conversation_id}`,
+          tag: `ai-handoff-${job.conversation_id}`,
+        }).catch((err) => {
+          console.error('[ai reply queue] push notification failed:', err)
+        })
+      } else {
+        await db
+          .from('conversations')
+          .update({ ai_last_turn_processed_at: new Date().toISOString() })
+          .eq('id', job.conversation_id)
+      }
 
       await db
         .from('ai_reply_queue')

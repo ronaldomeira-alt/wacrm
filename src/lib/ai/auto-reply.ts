@@ -84,8 +84,8 @@ async function appendPostHandoffCustomerUpdate(
     const base = (existingSummary ?? '').trim()
     const entry = `[Atualização pós-encaminhamento]: ${sanitized}`
 
-    // Idempotency / anti-duplication guard
-    if (base.includes(entry) || base.includes(sanitized)) return
+    // Idempotency / anti-duplication guard (exact entry match so short valid follow-ups like "Bessa" are preserved)
+    if (base.includes(entry)) return
 
     const combined = base ? `${base}\n${entry}` : entry
     if (combined.length > MAX_HANDOFF_SUMMARY_CHARS) {
@@ -269,6 +269,7 @@ export async function dispatchInboundToAiReply(
         inboundMessageId: inboundMessageId ?? null,
         errorCode: 'lock_contention',
         errorReason: 'Lock ativo durante chegada de nova mensagem; enfileirado para continuidade caso não seja absorvida pelo turno em curso.',
+        delaySeconds: 5,
       })
       return
     }
@@ -420,6 +421,7 @@ export async function dispatchInboundToAiReply(
             inboundMessageId: newestUnseenId ?? inboundMessageId ?? null,
             errorCode: 'mid_turn_reeval_limit',
             errorReason: 'Novas mensagens consecutivas chegaram durante reavaliação; reagendado para resposta consolidada.',
+            delaySeconds: 5,
           })
           return
         }
@@ -534,6 +536,7 @@ export async function dispatchInboundToAiReply(
           inboundMessageId: residualUnseenIds[0],
           errorCode: 'residual_window_message',
           errorReason: 'Nova mensagem do cliente chegou durante o envio externo à Meta; enfileirada para continuidade.',
+          delaySeconds: 5,
         })
       } else {
         await cancelPendingReplyRecovery(db, conversationId, 'completed')
