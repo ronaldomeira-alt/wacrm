@@ -346,6 +346,8 @@ export async function generateOpenCodeGo(
     return { text, usage }
   }
 
+  // Keep the same output budget for the JSON instead of spending it on reasoning.
+  const compact = args.compactLeadJson && resolvedModel.startsWith('deepseek-v4.1-flash')
   // Default: OpenAI-compatible Chat Completions (`/zen/go/v1/chat/completions`)
   const effort = pickReasoningEffort(spec, reasoningEffort, resolvedModel)
   const supportsStructured = spec ? spec.capabilities.structuredOutput : true
@@ -362,7 +364,7 @@ export async function generateOpenCodeGo(
           ...mergedMessages,
         ],
         max_tokens: effectiveMaxTokens,
-        ...(effort ? { reasoning_effort: effort } : {}),
+        ...(compact ? {thinking:{type:'disabled'}} : effort ? { reasoning_effort: effort } : {}),
         ...(structuredOutputRequired && supportsStructured
           ? { response_format: { type: 'json_object' } }
           : {}),
@@ -385,7 +387,7 @@ export async function generateOpenCodeGo(
 
   const remainingMs = deadline - Date.now()
   if (
-    structuredOutputRequired &&
+    !args.compactLeadJson && structuredOutputRequired &&
     supportsStructured &&
     (!text || typeof text !== 'string' || !text.trim()) &&
     !signal?.aborted &&
@@ -414,7 +416,7 @@ export async function generateOpenCodeGo(
             ...retryMessages,
           ],
           max_tokens: effectiveMaxTokens,
-          ...(effort ? { reasoning_effort: effort } : {}),
+          ...(compact ? {thinking:{type:'disabled'}} : effort ? { reasoning_effort: effort } : {}),
         }),
         signal: buildRequestSignal(remainingMs, signal),
       })

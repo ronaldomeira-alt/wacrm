@@ -20,6 +20,7 @@ export interface ProviderArgs {
   /** Overrides defaults.ts's MAX_OUTPUT_TOKENS for this call — for a
    *  response shape (e.g. the learning scan's candidate array) that can
    *  legitimately need more room than a short conversational reply. */
+  compactLeadJson?: boolean
   maxOutputTokens?: number
 }
 

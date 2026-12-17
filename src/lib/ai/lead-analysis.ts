@@ -99,9 +99,9 @@ export async function applyLeadAnalysisResult(args: ApplyLeadAnalysisArgs): Prom
     }
   }
 
-  await applyStageSuggestion(args)
   await applyLeadScore(args)
   await applyQualifiedLeadSignal(args)
+  await applyStageSuggestion(args)
 }
 
 // ============================================================
@@ -125,15 +125,7 @@ export async function applyLeadAnalysisResult(args: ApplyLeadAnalysisArgs): Prom
 // "before" default (0, see dispatchInboundToLeadAnalysis) is < 7 too, so
 // the crossing is still detected — no special-casing needed.
 //
-// A lead that drops back below 7 and later crosses again would, under
-// this same logic, attempt to send a second time. That residual case is
-// intentionally left to the deterministic event_id
-// (`qualified-lead:<conversationId>`, see meta-capi.ts) rather than a
-// second piece of state here: Meta collapses any repeat of that same
-// event_id for the same conversation, so at most one QualifiedLead is
-// ever actually counted for it, however many times this function is
-// (re)triggered.
-// ============================================================
+// The durable reservation, including races with manual clicks, is in Postgres.
 async function applyQualifiedLeadSignal(args: ApplyLeadAnalysisArgs): Promise<void> {
   const { db, accountId, conversationId, result } = args
   if (!result.lead_score) return // nothing new to evaluate this batch
@@ -144,35 +136,24 @@ async function applyQualifiedLeadSignal(args: ApplyLeadAnalysisArgs): Promise<vo
   if (scoreNow < QUALIFIED_LEAD_MIN_SCORE) return // didn't cross this batch
 
   try {
-    if (args.metaCapiTestEventCode) {
-      await sendQualifiedLeadEvent(db, accountId, conversationId, {
-        testEventCode: args.metaCapiTestEventCode,
-      })
-    } else {
-      await sendQualifiedLeadEvent(db, accountId, conversationId)
-    }
-  } catch (err) {
-    console.error('[lead-analysis] QualifiedLead CAPI event failed:', err)
+    const receipt = args.metaCapiTestEventCode
+      ? await sendQualifiedLeadEvent(db, accountId, conversationId, {testEventCode:args.metaCapiTestEventCode})
+      : await sendQualifiedLeadEvent(db, accountId, conversationId)
+    if (receipt && !receipt.sent) console.warn('[QualifiedLead] crossing', conversationId, receipt.reason)
+  } catch {
+    console.error('[QualifiedLead] delivery interrupted', conversationId)
   }
 }
 
-// Score IA (migration 082) — writes contacts.ai_score/ai_score_reason/
-// ai_score_updated_at from the same extraction pass that already
-// produces tags, per the AGENTS task's "reuse the same reading, don't
-// add a second AI call" requirement. No-op when the model didn't
-// return a lead_score.
 async function applyLeadScore(args: ApplyLeadAnalysisArgs): Promise<void> {
-  const { db, contactId, result } = args
-  if (!result.lead_score) return
-
-  await db
-    .from('contacts')
-    .update({
-      ai_score: result.lead_score.value,
-      ai_score_reason: result.lead_score.reason,
-      ai_score_updated_at: new Date().toISOString(),
-    })
-    .eq('id', contactId)
+  const score = args.result.lead_score
+  if (!score) return
+  const {data,error} = await args.db.rpc('save_lead_score_v2', {
+    p_account:args.accountId, p_contact:args.contactId, p_conversation:args.conversationId,
+    p_score:score.value, p_reason:score.reason, p_threshold:QUALIFIED_LEAD_MIN_SCORE,
+    p_test:!!args.metaCapiTestEventCode,
+  })
+  if(error || data!==true) throw new Error('score persistence failed')
 }
 
 async function applyStageSuggestion(args: ApplyLeadAnalysisArgs): Promise<void> {
@@ -304,10 +285,7 @@ async function applyStageSuggestion(args: ApplyLeadAnalysisArgs): Promise<void> 
 }
 
 // ============================================================
-// Extract — one provider call, strict-JSON-in-prompt (no provider
-// JSON mode exists in this codebase's adapters, and this block must
-// not add a new integration/provider — see providers/openai.ts /
-// providers/anthropic.ts, both called here unmodified).
+// Extract — reuse one provider call, constrain JSON on supported adapters.
 // ============================================================
 
 interface ExtractArgs {
@@ -352,6 +330,7 @@ async function extractLeadIntelligence(
     accountId: args.accountId,
     conversationId: args.conversationId,
     mode: 'lead_analysis',
+    structuredOutputRequired: true,
     systemPrompt,
     messages: [{ role: 'user' as const, content: userPrompt }],
     logUsage: false,
@@ -375,6 +354,7 @@ async function extractLeadIntelligence(
 // ============================================================
 
 interface DispatchArgs {
+  recovery?: boolean
   accountId: string
   conversationId: string
   contactId: string
@@ -393,13 +373,15 @@ export async function dispatchInboundToLeadAnalysis(args: DispatchArgs): Promise
     const config = await loadAiConfig(db, accountId)
     if (!config) return
 
-    const { data: claimed, error: claimErr } = await db.rpc('claim_lead_analysis_slot', {
+    const { data: claimed, error: claimErr } = await db.rpc('claim_lead_analysis_v2', {
+      p_recovery: !!args.recovery,
+      p_single: process.env.LEAD_ANALYSIS_SINGLE_INBOUND === 'true',
       p_account_id: accountId,
       p_contact_id: contactId,
       p_cooldown_seconds: LEAD_ANALYSIS_COOLDOWN_SECONDS,
     })
     if (claimErr) {
-      console.error('[lead analysis] claim_lead_analysis_slot failed:', claimErr)
+      console.error('[lead analysis] reservation failed', claimErr.code)
       return
     }
     if (claimed !== true) return // cooldown in effect, or a concurrent run already has it
@@ -462,7 +444,7 @@ export async function dispatchInboundToLeadAnalysis(args: DispatchArgs): Promise
     const textRows = rows
       .map((m) => ({ m, text: effectiveMessageText(m) }))
       .filter((r): r is { m: (typeof rows)[number]; text: string } => r.text !== null)
-    if (textRows.length === 0) return // nothing new to learn from
+    if (!textRows.some(({m})=>m.sender_type==='customer')) return // nothing new to learn from
 
     const newMessages: ChatMessage[] = textRows.map((r) => ({
       role: r.m.sender_type === 'customer' ? 'user' : 'assistant',
@@ -543,8 +525,8 @@ export async function dispatchInboundToLeadAnalysis(args: DispatchArgs): Promise
       attemptNumber: extraction.attemptCount,
     })
 
-    if (!extraction.result) {
-      console.warn('[lead analysis] model output was not valid JSON — skipping this run')
+    if (!extraction.result || !extraction.result.lead_score) {
+      console.warn('[lead analysis] invalid_or_missing_score', conversationId, extraction.model, extraction.usage?.completionTokens)
       return
     }
 
@@ -559,7 +541,7 @@ export async function dispatchInboundToLeadAnalysis(args: DispatchArgs): Promise
       currentAiScore: currentScore,
     })
 
-    await db
+    const {error: cursorError} = await db
       .from('lead_intelligence')
       .update({
         summary: extraction.result.summary,
@@ -567,6 +549,8 @@ export async function dispatchInboundToLeadAnalysis(args: DispatchArgs): Promise
         last_analyzed_at: new Date().toISOString(),
       })
       .eq('contact_id', contactId)
+
+    if(cursorError) throw new Error('lead analysis cursor update failed')
 
     // Recalcula os Matches determinísticos do lead com base no novo perfil
     try {
@@ -577,4 +561,22 @@ export async function dispatchInboundToLeadAnalysis(args: DispatchArgs): Promise
   } catch (err) {
     console.error('[lead analysis] dispatch failed:', err)
   }
+}
+
+// Only pending inbound turns observed since deployment. No scan of old chats.
+export async function recoverLeadAnalysis(db:SupabaseClient) {
+  const {data,error}=await db.from('lead_intelligence')
+    .select('account_id,contact_id').lte('analysis_due_at',new Date().toISOString())
+    .order('analysis_due_at').limit(2)
+  if(error) throw new Error('lead analysis queue read')
+  await Promise.all((data??[]).map(async row=>{
+    const {data:conv,error:readError}=await db.from('conversations').select('id,contacts!inner(blocked_at)')
+      .eq('contact_id',row.contact_id).eq('account_id',row.account_id).is('contacts.blocked_at',null).maybeSingle()
+    if(readError) throw new Error('lead analysis conversation read')
+    if(!conv) {
+      await db.from('lead_intelligence').update({analysis_due_at:null}).eq('contact_id',row.contact_id)
+      return
+    }
+    await dispatchInboundToLeadAnalysis({accountId:row.account_id,contactId:row.contact_id,conversationId:conv.id,recovery:true})
+  }))
 }

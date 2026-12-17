@@ -67,6 +67,7 @@ export async function generateDeepSeek(args: ProviderArgs): Promise<ProviderResu
           { role: 'system', content: systemPrompt },
           ...mergedMessages,
         ],
+        ...(args.compactLeadJson && (model||'deepseek-flash')==='deepseek-flash' ? { thinking:{type:'disabled'} } : {}),
         max_tokens: maxOutputTokens ?? MAX_OUTPUT_TOKENS,
         ...(structuredOutputRequired ? { response_format: { type: 'json_object' } } : {}),
       }),
@@ -88,7 +89,7 @@ export async function generateDeepSeek(args: ProviderArgs): Promise<ProviderResu
 
   const remainingMs = deadline - Date.now()
   if (
-    structuredOutputRequired &&
+    !args.compactLeadJson && structuredOutputRequired &&
     (!text || typeof text !== 'string' || !text.trim()) &&
     !signal?.aborted &&
     remainingMs > 2000
@@ -115,7 +116,8 @@ export async function generateDeepSeek(args: ProviderArgs): Promise<ProviderResu
             { role: 'system', content: systemPrompt },
             ...retryMessages,
           ],
-          max_tokens: maxOutputTokens ?? MAX_OUTPUT_TOKENS,
+          ...(args.compactLeadJson && (model||'deepseek-flash')==='deepseek-flash' ? { thinking:{type:'disabled'} } : {}),
+        max_tokens: maxOutputTokens ?? MAX_OUTPUT_TOKENS,
         }),
         signal: buildRequestSignal(remainingMs, signal),
       })

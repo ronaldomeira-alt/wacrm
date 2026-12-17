@@ -83,6 +83,7 @@ async function invokeAdapter(args: {
   signal?: AbortSignal
   sessionId?: string
   structuredOutputRequired?: boolean
+  compactLeadJson?: boolean
   maxOutputTokens?: number
 }): Promise<{ text: string; usage: AiUsage | null }> {
   switch (args.provider) {
@@ -342,6 +343,7 @@ export async function executeAiInference(
           signal: controller.signal,
           sessionId: stableSessionId,
           structuredOutputRequired,
+          ...(mode==='lead_analysis' ? {compactLeadJson:true} : {}),
           maxOutputTokens,
         })
         const latencyMs = Date.now() - startedAt
