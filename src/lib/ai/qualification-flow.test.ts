@@ -17,14 +17,14 @@ afterEach(() => {
 });
 
 it.each(['deepseek', 'opencode_go'])(
-  'reserves JSON budget only for lead extraction on %s',
+  'mantém o raciocínio alto e o JSON na análise comercial em %s',
   async (provider) => {
     const fetch = vi
       .spyOn(global, 'fetch')
       .mockResolvedValue(
         new Response(
           JSON.stringify({
-            choices: [{ message: { content: '{"summary":{}}' } }],
+            choices: [{ finish_reason: 'stop', message: { content: '{"summary":{}}' } }],
           })
         )
       );
@@ -36,15 +36,15 @@ it.each(['deepseek', 'opencode_go'])(
       messages: [{ role: 'user', content: 'teste' }],
       timeoutMs: 8000,
       structuredOutputRequired: true,
-      compactLeadJson: true,
+      leadAnalysis: true,
     });
     const body = JSON.parse(String(fetch.mock.calls[0][1]?.body));
     expect(body).toMatchObject({
-      thinking: { type: 'disabled' },
-      max_tokens: 1024,
+      thinking: { type: 'enabled' },
+      reasoning_effort: 'high',
+      max_tokens: 32768,
       response_format: { type: 'json_object' },
     });
-    expect(body.reasoning_effort).toBeUndefined();
     expect(fetch).toHaveBeenCalledOnce();
   }
 );
