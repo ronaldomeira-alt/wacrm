@@ -3,7 +3,7 @@
 import { useState, useEffect } from 'react';
 import { Button } from '@/components/ui/button';
 import { toast } from 'sonner';
-import { Loader2, CheckCircle2, RefreshCw } from 'lucide-react';
+import { Loader2, CheckCircle2 } from 'lucide-react';
 import { format } from 'date-fns';
 import { ptBR } from 'date-fns/locale';
 
@@ -32,7 +32,17 @@ function MetaInfinityIcon({ className = 'size-3.5' }: { className?: string }) {
   );
 }
 
-export function MetaCapiQualifyButton({
+export function MetaCapiQualifyButton(props: MetaCapiQualifyButtonProps) {
+  const key = [
+    props.conversationId,
+    props.contactId,
+    props.initialQualifiedAt,
+    props.hasCtwaClid,
+  ].join('/');
+  return <QualificationControl key={key} {...props} />;
+}
+
+function QualificationControl({
   conversationId,
   contactId,
   initialQualifiedAt,
@@ -44,43 +54,34 @@ export function MetaCapiQualifyButton({
     initialQualifiedAt ?? null
   );
   const [loading, setLoading] = useState(false);
-  const [_knownHasClid, setKnownHasClid] = useState<boolean | undefined>(
+  const [knownHasClid, setKnownHasClid] = useState<boolean | undefined>(
     hasCtwaClid
   );
-  void _knownHasClid;
-
-  // Sincroniza se a prop mudar
-  useEffect(() => {
-    if (initialQualifiedAt !== undefined) {
-      setQualifiedAt(initialQualifiedAt);
-    }
-  }, [initialQualifiedAt]);
 
   useEffect(() => {
-    if (hasCtwaClid !== undefined) {
-      setKnownHasClid(hasCtwaClid);
-    }
-  }, [hasCtwaClid]);
+    let active = true;
 
-  // Se não foi fornecido initialQualifiedAt nem hasCtwaClid, busca status leve via GET
-  useEffect(() => {
-    if (initialQualifiedAt === undefined && (conversationId || contactId)) {
+    if (
+      (initialQualifiedAt === undefined || hasCtwaClid === undefined) &&
+      (conversationId || contactId)
+    ) {
       const param = conversationId
-        ? `conversationId=${conversationId}`
-        : `contactId=${contactId}`;
-      fetch(`/api/meta-capi/qualify-lead?${param}`)
+        ? 'conversationId=' + conversationId
+        : 'contactId=' + contactId;
+      fetch('/api/meta-capi/qualify-lead?' + param)
         .then((r) => r.json())
         .then((data) => {
-          if (data && !data.error) {
-            if (data.qualified_at) setQualifiedAt(data.qualified_at);
-            if (data.has_ctwa_clid !== undefined) setKnownHasClid(data.has_ctwa_clid);
+          if (active && data && !data.error) {
+            setQualifiedAt(data.qualified_at ?? null);
+            setKnownHasClid(data.has_ctwa_clid);
           }
         })
-        .catch(() => {
-          // Falha silenciosa na consulta inicial
-        });
+        .catch(() => {});
     }
-  }, [conversationId, contactId, initialQualifiedAt]);
+    return () => {
+      active = false;
+    };
+  }, [conversationId, contactId, initialQualifiedAt, hasCtwaClid]);
 
   async function handleQualify() {
     if (!conversationId && !contactId) return;
@@ -99,13 +100,19 @@ export function MetaCapiQualifyButton({
         throw new Error(data.error || 'Falha ao qualificar lead na Meta');
       }
 
-      const now = data.qualified_at || new Date().toISOString();
+      const now = data.qualified_at;
+      if (!now) throw new Error('Sem confirmação persistida.');
       setQualifiedAt(now);
       setKnownHasClid(true);
-      toast.success('Lead qualificado comunicado à Meta com sucesso! (CAPI)');
+      toast.success(
+        data.duplicate
+          ? 'Qualificação já registrada.'
+          : 'A API da Meta confirmou o recebimento.'
+      );
       if (onQualified) onQualified(now);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Erro ao qualificar lead';
+      const msg =
+        err instanceof Error ? err.message : 'Erro ao qualificar lead';
       toast.error(msg);
     } finally {
       setLoading(false);
@@ -119,39 +126,27 @@ export function MetaCapiQualifyButton({
   return (
     <div className={`inline-flex items-center ${className}`}>
       {qualifiedAt ? (
-        <div className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/25 bg-emerald-500/10 px-2.5 py-1 text-xs text-emerald-400 font-medium">
+        <div className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/25 bg-emerald-500/10 px-2.5 py-1 text-xs font-medium text-emerald-400">
           <CheckCircle2 className="size-3.5 shrink-0" />
-          <span className="text-[11px] font-semibold leading-tight">
-            Qualificado na Meta
-          </span>
-
-          <Button
-            type="button"
-            variant="ghost"
-            size="xs"
-            onClick={handleQualify}
-            disabled={loading}
-            title={
-              formattedDate
-                ? `Enviado em ${formattedDate}. Clique para reenviar à Meta CAPI.`
-                : 'Reenviar evento à Meta Conversions API'
-            }
-            className="h-5 w-5 p-0 text-muted-foreground hover:text-foreground shrink-0 ml-1"
+          <span
+            title={formattedDate ?? undefined}
+            className="text-[11px] leading-tight font-semibold"
           >
-            {loading ? (
-              <Loader2 className="size-2.5 animate-spin" />
-            ) : (
-              <RefreshCw className="size-2.5" />
-            )}
-          </Button>
+            Envio registrado
+          </span>
         </div>
       ) : (
         <Button
           type="button"
           onClick={handleQualify}
-          disabled={loading}
+          disabled={loading || knownHasClid === false}
+          title={
+            knownHasClid === false
+              ? 'Esta conversa não tem identificador de clique CTWA.'
+              : undefined
+          }
           size="sm"
-          className="bg-[#0081FB] hover:bg-[#0074e4] text-white inline-flex items-center justify-center gap-1.5 text-xs font-semibold shadow-xs transition-all rounded-md px-2.5"
+          className="inline-flex items-center justify-center gap-1.5 rounded-md bg-[#0081FB] px-2.5 text-xs font-semibold text-white shadow-xs transition-all hover:bg-[#0074e4]"
         >
           {loading ? (
             <>
@@ -161,7 +156,11 @@ export function MetaCapiQualifyButton({
           ) : (
             <>
               <MetaInfinityIcon className="size-3.5 shrink-0" />
-              <span>Qualificar Lead na Meta</span>
+              <span>
+                {knownHasClid === false
+                  ? 'Sem clique CTWA'
+                  : 'Qualificar Lead na Meta'}
+              </span>
             </>
           )}
         </Button>

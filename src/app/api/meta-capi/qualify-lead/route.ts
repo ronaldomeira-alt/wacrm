@@ -32,7 +32,10 @@ export async function GET(request: Request) {
       query = query.eq('contact_id', contactId);
     }
 
-    const { data: convs, error } = await query;
+    const { data: convs, error } = await query.order('last_message_at', {
+      ascending: false,
+      nullsFirst: false,
+    });
     if (error) {
       return NextResponse.json({ error: error.message }, { status: 500 });
     }
@@ -119,15 +122,16 @@ export async function POST(request: Request) {
     const result = await sendQualifiedLeadEvent(
       ctx.supabase,
       ctx.accountId,
-      targetConvId
+      targetConvId,
+      { manual: true }
     );
 
     if (result.sent) {
-      const now = new Date().toISOString();
       return NextResponse.json({
         ok: true,
         sent: true,
-        qualified_at: now,
+        qualified_at: result.qualifiedAt,
+        duplicate: !!result.duplicate,
         conversation_id: targetConvId,
       });
     }
@@ -162,10 +166,10 @@ export async function POST(request: Request) {
       {
         ok: false,
         sent: false,
-        reason: 'graph_api_error',
+        reason: result.reason,
         error: result.detail || 'Erro ao comunicar com a Graph API da Meta.',
       },
-      { status: 502 }
+      { status: result.reason === 'not_ready' ? 409 : 502 }
     );
   } catch (err) {
     return toErrorResponse(err);

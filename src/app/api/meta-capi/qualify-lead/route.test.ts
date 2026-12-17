@@ -8,7 +8,10 @@ const mocks = vi.hoisted(() => ({
 vi.mock('@/lib/auth/account', () => ({
   requireRole: mocks.requireRole,
   toErrorResponse: vi.fn((err: unknown) =>
-    Response.json({ error: err instanceof Error ? err.message : 'Error' }, { status: 500 })
+    Response.json(
+      { error: err instanceof Error ? err.message : 'Error' },
+      { status: 500 }
+    )
   ),
 }));
 
@@ -45,7 +48,10 @@ describe('POST /api/meta-capi/qualify-lead', () => {
   });
 
   it('triggers sendQualifiedLeadEvent and returns 200 on success with conversationId', async () => {
-    mocks.sendQualifiedLeadEvent.mockResolvedValue({ sent: true });
+    mocks.sendQualifiedLeadEvent.mockResolvedValue({
+      sent: true,
+      qualifiedAt: '2026-12-16T21:30:36Z',
+    });
 
     const req = new Request('http://localhost/api/meta-capi/qualify-lead', {
       method: 'POST',
@@ -57,11 +63,13 @@ describe('POST /api/meta-capi/qualify-lead', () => {
     const json = await res.json();
     expect(json.ok).toBe(true);
     expect(json.sent).toBe(true);
+    expect(json.qualified_at).toBe('2026-12-16T21:30:36Z');
     expect(json.conversation_id).toBe(mockConvId);
     expect(mocks.sendQualifiedLeadEvent).toHaveBeenCalledWith(
       expect.anything(),
       mockAccountId,
-      mockConvId
+      mockConvId,
+      { manual: true }
     );
   });
 

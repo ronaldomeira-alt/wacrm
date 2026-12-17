@@ -44,6 +44,11 @@ function fakeDb(existingPending: { id: string; payload: unknown } | null = null)
   const calls: FakeSuggestionsDb['calls'] = { insert: [], update: [], contactUpdate: [], dealUpdate: [] };
 
   const db = {
+    rpc(name:string, args:{p_score:number;p_reason:string}) {
+      if(name!=='save_lead_score_v2') throw new Error(name)
+      calls.contactUpdate.push({ai_score:args.p_score,ai_score_reason:args.p_reason})
+      return Promise.resolve({data:true,error:null})
+    },
     from(table: string) {
       if (table === 'contacts') {
         return {
@@ -808,14 +813,7 @@ describe('applyLeadAnalysisResult — QualifiedLead Meta signal (independent of 
     await applyLeadAnalysisResult(args);
     await applyLeadAnalysisResult(args); // same batch reprocessed (webhook redelivery, crash-retry, etc.)
 
-    // lead-analysis.ts does not itself block the second attempt — that's
-    // deliberate (see the file-level comment on applyQualifiedLeadSignal).
-    // What guarantees Meta only ever counts ONE QualifiedLead is that both
-    // calls target the exact same (db, accountId, conversationId), which
-    // meta-capi.ts turns into the same deterministic event_id
-    // (`qualified-lead:<conversationId>`) every time — proven separately
-    // in meta-capi.test.ts's "deterministic event_id ... stable across
-    // calls" test.
+    // Delivery owns the durable reservation, not this mocked caller.
     expect(mocks.sendQualifiedLeadEvent).toHaveBeenCalledTimes(2);
     expect(mocks.sendQualifiedLeadEvent).toHaveBeenNthCalledWith(1, db, BASE_ARGS.accountId, BASE_ARGS.conversationId);
     expect(mocks.sendQualifiedLeadEvent).toHaveBeenNthCalledWith(2, db, BASE_ARGS.accountId, BASE_ARGS.conversationId);
