@@ -1,4 +1,5 @@
 import { AiError, type ProviderResult } from '../types'
+import { DEEPSEEK_LEAD_GENERATION, isDeepSeekLeadModel, requireCompleteLeadOutput } from '../deepseek-lead'
 import { MAX_OUTPUT_TOKENS } from '../defaults'
 import {
   buildRequestSignal,
@@ -15,7 +16,9 @@ const JSON_RETRY_ENFORCEMENT =
 
 interface DeepSeekResponse {
   choices?: {
+    finish_reason?: string | null
     message?: {
+      refusal?: unknown
       content?: string | null
       reasoning_content?: string | null
     }
@@ -23,6 +26,7 @@ interface DeepSeekResponse {
   usage?: {
     prompt_tokens?: number
     completion_tokens?: number
+    completion_tokens_details?: { reasoning_tokens?: number }
     total_tokens?: number
     prompt_cache_hit_tokens?: number
     prompt_cache_miss_tokens?: number
@@ -49,6 +53,7 @@ export async function generateDeepSeek(args: ProviderArgs): Promise<ProviderResu
     })
   }
 
+  const commercial = args.leadAnalysis && isDeepSeekLeadModel('deepseek', model || 'deepseek-flash')
   const deadline = Date.now() + timeoutMs
   const mergedMessages = mergeConsecutive(messages)
   const headers = {
@@ -67,9 +72,10 @@ export async function generateDeepSeek(args: ProviderArgs): Promise<ProviderResu
           { role: 'system', content: systemPrompt },
           ...mergedMessages,
         ],
-        ...(args.compactLeadJson && (model||'deepseek-flash')==='deepseek-flash' ? { thinking:{type:'disabled'} } : {}),
-        max_tokens: maxOutputTokens ?? MAX_OUTPUT_TOKENS,
-        ...(structuredOutputRequired ? { response_format: { type: 'json_object' } } : {}),
+        ...(commercial ? DEEPSEEK_LEAD_GENERATION : {
+          max_tokens: maxOutputTokens ?? MAX_OUTPUT_TOKENS,
+          ...(structuredOutputRequired ? { response_format: { type: 'json_object' } } : {}),
+        }),
       }),
       signal: buildRequestSignal(timeoutMs, signal),
     })
@@ -89,7 +95,7 @@ export async function generateDeepSeek(args: ProviderArgs): Promise<ProviderResu
 
   const remainingMs = deadline - Date.now()
   if (
-    !args.compactLeadJson && structuredOutputRequired &&
+    !args.leadAnalysis && structuredOutputRequired &&
     (!text || typeof text !== 'string' || !text.trim()) &&
     !signal?.aborted &&
     remainingMs > 2000
@@ -116,8 +122,7 @@ export async function generateDeepSeek(args: ProviderArgs): Promise<ProviderResu
             { role: 'system', content: systemPrompt },
             ...retryMessages,
           ],
-          ...(args.compactLeadJson && (model||'deepseek-flash')==='deepseek-flash' ? { thinking:{type:'disabled'} } : {}),
-        max_tokens: maxOutputTokens ?? MAX_OUTPUT_TOKENS,
+          max_tokens: maxOutputTokens ?? MAX_OUTPUT_TOKENS,
         }),
         signal: buildRequestSignal(remainingMs, signal),
       })
@@ -134,18 +139,20 @@ export async function generateDeepSeek(args: ProviderArgs): Promise<ProviderResu
     text = retryData?.choices?.[0]?.message?.content ?? ''
   }
 
-  if (!text || typeof text !== 'string' || !text.trim()) {
-    throw new AiError('DeepSeek returned an empty response.', {
-      code: 'empty_response',
-    })
-  }
-
   const usage = normalizeUsage({
     prompt: data?.usage?.prompt_tokens,
     completion: data?.usage?.completion_tokens,
     total: data?.usage?.total_tokens,
     cached: data?.usage?.prompt_cache_hit_tokens,
+    ...(commercial ? { reasoning: data?.usage?.completion_tokens_details?.reasoning_tokens } : {}),
   })
+
+  if (commercial) return { text: requireCompleteLeadOutput(data?.choices?.[0], usage), usage }
+  if (!text || typeof text !== 'string' || !text.trim()) {
+    throw new AiError('DeepSeek returned an empty response.', {
+      code: 'empty_response',
+    })
+  }
 
   return { text, usage }
 }

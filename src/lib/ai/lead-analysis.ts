@@ -3,6 +3,7 @@ import type { SupabaseClient } from '@supabase/supabase-js'
 import { supabaseAdmin } from './admin-client'
 import { loadAiConfig } from './config'
 import { executeAiInference } from './provider-manager'
+import { isDeepSeekLeadModel, validDeepSeekLeadJson } from './deepseek-lead'
 import { logAiUsage } from './usage'
 import { effectiveMessageText } from './message-text'
 import type { AiConfig, AiProvider, AiUsage, ChatMessage } from './types'
@@ -337,7 +338,9 @@ async function extractLeadIntelligence(
   })
 
   return {
-    result: parseLeadAnalysisResult(res.text),
+    result: isDeepSeekLeadModel(res.provider, res.model) && !validDeepSeekLeadJson(res.text)
+      ? null
+      : parseLeadAnalysisResult(res.text),
     usage: res.usage,
     provider: res.provider,
     model: res.model,
@@ -388,7 +391,7 @@ export async function dispatchInboundToLeadAnalysis(args: DispatchArgs): Promise
 
     const { data: li } = await db
       .from('lead_intelligence')
-      .select('summary, last_message_id')
+      .select('summary, last_message_id, analyzing_since')
       .eq('contact_id', contactId)
       .maybeSingle()
 
@@ -493,6 +496,7 @@ export async function dispatchInboundToLeadAnalysis(args: DispatchArgs): Promise
       currentStageName = stages.find((s) => s.id === dealRow.stage_id)?.name ?? null
     }
 
+    const inferenceStarted = Date.now()
     let extraction: Awaited<ReturnType<typeof extractLeadIntelligence>>
     try {
       extraction = await extractLeadIntelligence({
@@ -523,11 +527,26 @@ export async function dispatchInboundToLeadAnalysis(args: DispatchArgs): Promise
       latencyMs: extraction.latencyMs,
       fallbackUsed: extraction.fallbackUsed,
       attemptNumber: extraction.attemptCount,
+      ...(!extraction.result?.lead_score && isDeepSeekLeadModel(extraction.provider, extraction.model)
+        ? { status: 'failed' as const, errorCode: 'invalid_lead_json' }
+        : {}),
     })
 
     if (!extraction.result || !extraction.result.lead_score) {
       console.warn('[lead analysis] invalid_or_missing_score', conversationId, extraction.model, extraction.usage?.completionTokens)
       return
+    }
+
+    // A longer generation can outlive the batching window. Discard an old
+    // answer if another batch has already taken over this contact.
+    if (isDeepSeekLeadModel(extraction.provider, extraction.model) &&
+        Date.now() - inferenceStarted >= LEAD_ANALYSIS_COOLDOWN_SECONDS * 1000) {
+      const current = await db.from('lead_intelligence')
+        .select('analyzing_since, last_message_id')
+        .eq('contact_id', contactId)
+        .maybeSingle()
+      if (current.error || !current.data || !li?.analyzing_since || current.data.analyzing_since !== li.analyzing_since ||
+          current.data.last_message_id !== li.last_message_id) return
     }
 
     await applyLeadAnalysisResult({

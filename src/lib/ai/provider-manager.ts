@@ -6,6 +6,7 @@ import {
   recordProviderFailure,
   recordProviderSuccess,
 } from './circuit-breaker'
+import { DEEPSEEK_LEAD_TIMEOUT_MS, IncompleteLeadOutput, isDeepSeekLeadModel } from './deepseek-lead'
 import { AI_PROVIDER_DEFAULT_MODEL, aiRequestTimeoutMs } from './defaults'
 import { checkOpenCodeGoQuotaGate } from './opencode-quota'
 import { generateAnthropic } from './providers/anthropic'
@@ -83,7 +84,7 @@ async function invokeAdapter(args: {
   signal?: AbortSignal
   sessionId?: string
   structuredOutputRequired?: boolean
-  compactLeadJson?: boolean
+  leadAnalysis?: boolean
   maxOutputTokens?: number
 }): Promise<{ text: string; usage: AiUsage | null }> {
   switch (args.provider) {
@@ -174,8 +175,12 @@ export async function executeAiInference(
     await yieldIfPriorityActive(accountId, mode)
 
     const defaultTimeout = aiRequestTimeoutMs()
-    const primaryTimeout = config.primaryTimeoutMs ?? defaultTimeout
-    const secondaryTimeout = config.secondaryTimeoutMs ?? defaultTimeout
+    const timeoutFor = (provider: AiProvider | null | undefined, model: string | null | undefined, ms = defaultTimeout) =>
+      mode === 'lead_analysis' && provider && isDeepSeekLeadModel(provider, model?.trim() || AI_PROVIDER_DEFAULT_MODEL[provider])
+        ? Math.max(ms, DEEPSEEK_LEAD_TIMEOUT_MS)
+        : ms
+    const primaryTimeout = timeoutFor(config.provider, config.model, config.primaryTimeoutMs)
+    const secondaryTimeout = timeoutFor(config.secondaryProvider, config.secondaryModel, config.secondaryTimeoutMs)
     const globalBudgetMs = primaryTimeout + (config.fallbackEnabled ? secondaryTimeout : 0) + 2_000
     const globalController = new AbortController()
     onCallerAbort = () => globalController.abort(signal?.reason)
@@ -343,7 +348,7 @@ export async function executeAiInference(
           signal: controller.signal,
           sessionId: stableSessionId,
           structuredOutputRequired,
-          ...(mode==='lead_analysis' ? {compactLeadJson:true} : {}),
+          ...(mode === 'lead_analysis' ? { leadAnalysis: true } : {}),
           maxOutputTokens,
         })
         const latencyMs = Date.now() - startedAt
@@ -407,24 +412,30 @@ export async function executeAiInference(
               })
         lastError = aiErr
 
-        if (logUsage && db && accountId) {
+        // Extraction logs successful calls after validating the JSON. A failed
+        // attempt never reaches that point, even if the reserve route succeeds.
+        const incomplete = aiErr instanceof IncompleteLeadOutput
+        if ((logUsage || (mode === 'lead_analysis' && isDeepSeekLeadModel(candidate.provider, candidate.model))) && db && accountId) {
           await logAiUsage(db, {
             accountId,
             conversationId,
             mode,
             provider: candidate.provider,
             model: candidate.model,
-            usage: null,
+            usage: incomplete ? aiErr.usage : null,
             latencyMs,
             status: aiErr.code === 'timeout' ? 'timeout' : 'failed',
             errorCode: aiErr.code,
             errorReason: aiErr.message,
             fallbackUsed: candidate.isFallback,
             attemptNumber,
-            consumptionType: 'unknown',
+            ...(incomplete && aiErr.usage ? {} : { consumptionType: 'unknown' as const }),
             logUnknown: true,
           })
         }
+
+        // A token limit is not a provider outage. Do not trip Clara's circuit.
+        if (incomplete && aiErr.code !== 'empty_response') throw aiErr
 
         if (!bypassCircuitBreaker) {
           await recordProviderFailure(db, accountId, candidate.provider, {

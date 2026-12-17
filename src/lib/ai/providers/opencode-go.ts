@@ -1,4 +1,5 @@
 import { AiError, type AiProviderCostMeta, type ProviderResult } from '../types'
+import { DEEPSEEK_LEAD_GENERATION, isDeepSeekLeadModel, requireCompleteLeadOutput } from '../deepseek-lead'
 import { MAX_OUTPUT_TOKENS } from '../defaults'
 import { getCachedOpenCodeModelSpec, type CatalogModel } from '../model-catalog'
 import {
@@ -31,7 +32,9 @@ interface OpenCodeUsageMeta {
 
 interface OpenCodeChatResponse {
   choices?: {
+    finish_reason?: string | null
     message?: {
+      refusal?: unknown
       content?: string | null
       reasoning_content?: string | null
     }
@@ -190,7 +193,8 @@ export async function generateOpenCodeGo(
     apiKey,
   })
 
-  const apiKind = spec?.recommendedApi || 'chat-completions'
+  const commercial = args.leadAnalysis && isDeepSeekLeadModel('opencode_go', resolvedModel)
+  const apiKind = commercial ? 'chat-completions' : spec?.recommendedApi || 'chat-completions'
   const mergedMessages = mergeConsecutive(messages)
   const requestSignal = buildRequestSignal(timeoutMs, signal)
   const stableSessionId = sessionId?.trim() || 'wacrm-default-session'
@@ -346,8 +350,6 @@ export async function generateOpenCodeGo(
     return { text, usage }
   }
 
-  // Keep the same output budget for the JSON instead of spending it on reasoning.
-  const compact = args.compactLeadJson && resolvedModel.startsWith('deepseek-v4.1-flash')
   // Default: OpenAI-compatible Chat Completions (`/zen/go/v1/chat/completions`)
   const effort = pickReasoningEffort(spec, reasoningEffort, resolvedModel)
   const supportsStructured = spec ? spec.capabilities.structuredOutput : true
@@ -363,11 +365,13 @@ export async function generateOpenCodeGo(
           { role: 'system', content: systemPrompt },
           ...mergedMessages,
         ],
-        max_tokens: effectiveMaxTokens,
-        ...(compact ? {thinking:{type:'disabled'}} : effort ? { reasoning_effort: effort } : {}),
-        ...(structuredOutputRequired && supportsStructured
-          ? { response_format: { type: 'json_object' } }
-          : {}),
+        ...(commercial ? DEEPSEEK_LEAD_GENERATION : {
+          max_tokens: effectiveMaxTokens,
+          ...(effort ? { reasoning_effort: effort } : {}),
+          ...(structuredOutputRequired && supportsStructured
+            ? { response_format: { type: 'json_object' } }
+            : {}),
+        }),
       }),
       signal: requestSignal,
     })
@@ -387,7 +391,7 @@ export async function generateOpenCodeGo(
 
   const remainingMs = deadline - Date.now()
   if (
-    !args.compactLeadJson && structuredOutputRequired &&
+    !args.leadAnalysis && structuredOutputRequired &&
     supportsStructured &&
     (!text || typeof text !== 'string' || !text.trim()) &&
     !signal?.aborted &&
@@ -416,7 +420,7 @@ export async function generateOpenCodeGo(
             ...retryMessages,
           ],
           max_tokens: effectiveMaxTokens,
-          ...(compact ? {thinking:{type:'disabled'}} : effort ? { reasoning_effort: effort } : {}),
+          ...(effort ? { reasoning_effort: effort } : {}),
         }),
         signal: buildRequestSignal(remainingMs, signal),
       })
@@ -431,13 +435,6 @@ export async function generateOpenCodeGo(
     const retryData = (await retryRes.json().catch(() => null)) as OpenCodeChatResponse | null
     data = retryData
     text = retryData?.choices?.[0]?.message?.content ?? ''
-  }
-
-  if (!text || typeof text !== 'string' || !text.trim()) {
-    throw new AiError('OpenCode Go returned an empty response.', {
-      code: 'empty_response',
-      status: 502,
-    })
   }
 
   const providerCost = extractOpenCodeCostMeta(data?.usage)
@@ -455,6 +452,14 @@ export async function generateOpenCodeGo(
   })
   if (usage && providerCost) {
     usage.providerCost = providerCost
+  }
+
+  if (commercial) return { text: requireCompleteLeadOutput(data?.choices?.[0], usage), usage }
+  if (!text || typeof text !== 'string' || !text.trim()) {
+    throw new AiError('OpenCode Go returned an empty response.', {
+      code: 'empty_response',
+      status: 502,
+    })
   }
 
   return { text, usage }
