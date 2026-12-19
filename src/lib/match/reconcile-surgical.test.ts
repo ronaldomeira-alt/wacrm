@@ -1136,3 +1136,24 @@ describe('validateReconcilePropertyId', () => {
     }
   });
 });
+
+describe('Samá Hills em acompanhamento', () => {
+  for (const mode of ['individual','completo']) {
+    it('desativa a projeção antiga sem recalcular no modo '+mode, async () => {
+      const id = 'dev-386a5440ead832f5';
+      const pid = ensurePropertyUuid(id);
+      expect(pid).toBe('0418c9bf-0000-426c-a1b2-c3d4e5f60000');
+      const row = invRow(id,{commercial_mode:'informativo',price:301372});
+      const stale = projectionFor(invRow(id,{}));
+      const {db,tables} = createDb(baseSeed({
+        inventory_properties:[row,betaInv], property_match_projections:[stale,projectionFor(betaInv)],
+        lead_property_matches:[{id:'pendente',account_id:accountId,property_id:pid,match_status:'novo'},{id:'hist',account_id:accountId,property_id:pid,match_status:'enviado'}],
+      }));
+      await reconcileInventoryWithProjections(db,accountId,mode==='individual'?{rawPropertyId:id}:{force:true});
+      expect(tables.property_match_projections.find(p=>p.property_id===pid)?.status).toBe('inativo');
+      expect(tables.lead_property_matches.some(m=>m.id==='hist')).toBe(true);
+      expect(tables.lead_property_matches.find(m=>m.id==='pendente')?.match_status).toBe('pausado');
+      expect(recalcCalls().some(call=>call.propertyId===pid)).toBe(false);
+    });
+  }
+});

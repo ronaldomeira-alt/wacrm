@@ -264,7 +264,14 @@ function createInMemorySupabase(seed: {
     tables,
     db: {
       from: (tableName: string) => makeBuilder(tableName),
-      rpc: vi.fn().mockResolvedValue({ data: null, error: { message: 'rpc not installed in unit mock' } }),
+      rpc: vi.fn(async (name: string, args?: {p_id?:string}) => {
+        if (name === 'livvy_offer_blocked') {
+          if (args?.p_id === ensurePropertyUuid('offline')) return {data:null,error:{message:'offline'}};
+          return {data:args?.p_id === '0418c9bf-0000-426c-a1b2-c3d4e5f60000',error:null};
+        }
+        if (name === 'livvy_restricted_offers') return {data:[],error:null};
+        return { data: null, error: { message: 'rpc not installed in unit mock' } };
+      }),
     } as unknown as SupabaseClient,
   };
 }
@@ -955,6 +962,13 @@ describe('Auditoria End-to-End do Módulo Match — WACRM + Meus Imóveis', () =
         }),
       });
 
+      const prior = structuredClone(tables.property_match_projections);
+      for (const [key,status] of [['dev-386a5440ead832f5',200],['offline',503]] as const) {
+        const stale = new Request(directReq.url,{method:'POST',headers:directReq.headers,
+          body: JSON.stringify({property_id:key,title:'Samá Hills',neighborhood:'Bairro dos Estados',status:'ativo'})});
+        expect((await postTunnelSyncRoute(stale)).status).toBe(status);
+        expect(tables.property_match_projections).toEqual(prior);
+      }
       const directRes = await postTunnelSyncRoute(directReq);
       expect(directRes.status).toBe(200);
       expect(tables.notifications.length).toBe(2); // 1 por membro da conta

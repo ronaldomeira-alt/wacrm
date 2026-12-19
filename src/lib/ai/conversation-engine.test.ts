@@ -1,4 +1,10 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+vi.mock('@/lib/push/admin-client',()=>({supabaseAdmin:()=>({
+  rpc:async (method:string)=>method==='livvy_restricted_offers'
+   ? {data:[{id:'dev-386a5440ead832f5',pid:'0418c9bf-0000-426c-a1b2-c3d4e5f60000',names:['Samá Hills']}],error:null}
+   : {data:null,error:'unexpected method'},
+})}));
+
 import type { SupabaseClient } from '@supabase/supabase-js';
 import {
   executeConversationalTurn,
@@ -647,6 +653,16 @@ describe('Property-specific response style instructions', () => {
 
     expect(result.systemPrompt).toContain('Sempre mencionar a vista para o mar antes de qualquer outro diferencial.');
     expect(result.systemPrompt).toContain('EXCEÇÕES DE COMPORTAMENTO DESTE EMPREENDIMENTO');
+  });
+
+  it('bloqueia oferta do Samá Hills mesmo com conhecimento anterior', async () => {
+    const result = await executeConversationalTurn({
+      db: mockDbForProperty('sama','Samá Hills',[]), accountId:'acc-1',config:makeMockConfig(),propertyId:'sama',
+      messages:[{role:'user',content:'Qual o preço do apartamento?'}],
+    });
+    expect(result.responseText).toContain('Tabela comercial ainda não disponibilizada');
+    expect(result.validatedMediaToSend).toEqual([]);
+    expect(result.usage).toBeNull();
   });
 
   it('never leaks one property own style instructions into a turn for a different (or no) property', async () => {

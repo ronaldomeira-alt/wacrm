@@ -167,6 +167,7 @@ export function inventoryRowToProjectionRow(
   targetAccountId: string
 ): ProjectionDbRow {
   const raw = (invRow.property_data || {}) as Record<string, unknown>;
+  if (raw.commercial_mode === 'informativo') throw new Error('Sem oferta comercial');
   const rawId = String(invRow.property_id || raw.id || '');
   const propertyId = ensurePropertyUuid(rawId);
 
@@ -466,7 +467,7 @@ async function reconcileSingleInventoryProperty(
       inventoryRows.find(
         (row) => String(row.account_id || '').toLowerCase() === inventoryAccountId.toLowerCase()
       ) || null;
-    const candidate = invRow ? inventoryRowToProjectionRow(invRow, accountId) : null;
+    const candidate = invRow && invRow.property_data?.commercial_mode !== 'informativo' ? inventoryRowToProjectionRow(invRow, accountId) : null;
     const canonicalPropertyId = candidate?.property_id || ensurePropertyUuid(rawPropertyId);
 
     // 2. Projeção e tombstone estritamente deste accountId + property_id canônico.
@@ -571,9 +572,12 @@ async function reconcileSingleInventoryProperty(
       // R1: limpar os matches 'novo' ANTES da desativação garante retry idempotente
       // (se o update passou e o delete falhou, a próxima tentativa ainda limpa o órfão).
       if (existing) {
-        const { error: cleanErr } = await db
-          .from('lead_property_matches')
-          .delete()
+        const nowIso = new Date().toISOString();
+        const matches = db.from('lead_property_matches');
+        const cleanup = invRow?.property_data?.commercial_mode === 'informativo'
+          ? matches.update({match_status:'pausado', paused_at:nowIso, updated_at:nowIso})
+          : matches.delete();
+        const { error: cleanErr } = await cleanup
           .eq('account_id', accountId)
           .eq('match_status', 'novo')
           .eq('property_id', canonicalPropertyId);
@@ -597,7 +601,6 @@ async function reconcileSingleInventoryProperty(
         }
 
         if (existing?.status === 'ativo') {
-          const nowIso = new Date().toISOString();
           const { error: deactErr } = await db
             .from('property_match_projections')
             .update({ status: 'inativo', updated_at: nowIso })
@@ -924,8 +927,14 @@ export async function reconcileInventoryWithProjections(
     const projectionsToUpsert: ProjectionDbRow[] = [];
     const propertiesToRecalculate: Array<{ propertyId: string; isRecentUpdate: boolean }> = [];
     const seenPropertyIds = new Set<string>();
+    const infoIds = new Set<string>();
 
     for (const inv of invRows as InventoryPropertyRawRow[]) {
+      // Ausente do conjunto ativo: desativa eventual projeção anterior, sem inserir outra.
+      if (inv.property_data?.commercial_mode === 'informativo') {
+        infoIds.add(ensurePropertyUuid(inv.property_id));
+        continue;
+      }
       const candidate = inventoryRowToProjectionRow(inv, accountId);
       if (deletedSet.has(candidate.property_id)) continue;
 
@@ -958,18 +967,19 @@ export async function reconcileInventoryWithProjections(
       const nowIso = new Date().toISOString();
       for (let i = 0; i < orphanActiveIds.length; i += 50) {
         const chunk = orphanActiveIds.slice(i, i + 50);
-        await db
-          .from('property_match_projections')
+        for (const pause of [true,false]) {
+          const ids = chunk.filter(pid=>infoIds.has(pid) === pause);
+          if (!ids.length) continue;
+          const matches = db.from('lead_property_matches');
+          const action = pause ? matches.update({match_status:'pausado',paused_at:nowIso,updated_at:nowIso}) : matches.delete();
+          const {error} = await action.eq('account_id',accountId).eq('match_status','novo').in('property_id',ids);
+          if (error) throw error;
+        }
+        const {error} = await db.from('property_match_projections')
           .update({ status: 'inativo', updated_at: nowIso })
           .eq('account_id', accountId)
           .in('property_id', chunk);
-
-        await db
-          .from('lead_property_matches')
-          .delete()
-          .eq('account_id', accountId)
-          .eq('match_status', 'novo')
-          .in('property_id', chunk);
+        if (error) throw error;
       }
       deactivatedOrphans = orphanActiveIds.length;
     }

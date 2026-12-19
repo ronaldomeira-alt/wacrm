@@ -1,3 +1,4 @@
+import { containsInformative } from '@/lib/match/offer-guard';
 // ============================================================
 // Outbound message send — the core that both the dashboard's
 // `/api/whatsapp/send` route and the public `/api/v1/messages`
@@ -326,6 +327,11 @@ export async function sendMessageToConversation(
     templateName,
     interactivePayload,
   });
+
+  if ((templateProperty || messageType === 'template' || /livvy[.]com[.]br|\/imovel\//i.test(contentText || '')) &&
+    await containsInformative(accountId,[templateProperty,templateName,templateParams,templateMessageParams,contentText,mediaUrl])) {
+    throw new SendMessageError('bad_request','Oferta comercial não confirmada.',422);
+  }
 
   const isMediaKind = (MEDIA_KINDS as readonly string[]).includes(messageType);
 

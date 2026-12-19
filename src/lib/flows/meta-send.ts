@@ -1,3 +1,4 @@
+import { containsInformative } from '@/lib/match/offer-guard';
 import {
   sendInteractiveButtons,
   sendInteractiveList,
@@ -79,6 +80,7 @@ export async function engineSendText(
 ): Promise<{ whatsapp_message_id: string }> {
   const db = supabaseAdmin()
 
+  if (await containsInformative(args.accountId, args)) throw new Error('Oferta não confirmada.');
   if (args.idempotencyKey) {
     const reservation = await reserveOutboundIntent(db, {
       accountId: args.accountId,
@@ -229,6 +231,7 @@ export async function engineSendMedia(
 ): Promise<{ whatsapp_message_id: string }> {
   const db = supabaseAdmin()
 
+  if (await containsInformative(args.accountId, args)) throw new Error('Oferta não confirmada.');
   if (args.idempotencyKey) {
     const reservation = await reserveOutboundIntent(db, {
       accountId: args.accountId,
@@ -413,6 +416,7 @@ async function sendInteractiveViaMeta(
 ): Promise<{ whatsapp_message_id: string }> {
   const db = supabaseAdmin()
 
+  if (await containsInformative(input.accountId,input)) throw new Error('Oferta não confirmada.');
   // Scope the contact + whatsapp_config lookups by account_id —
   // same defense-in-depth rationale as automations/meta-send.ts.
   // Migration 017 moved both tables to account-scoped tenancy.

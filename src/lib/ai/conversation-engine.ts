@@ -1,3 +1,4 @@
+import { containsInformative } from '@/lib/match/offer-guard';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import {
   MAX_AI_MEDIA_PER_TURN,
@@ -913,6 +914,18 @@ export async function executeConversationalTurn(
     }
   }
 
+  const noOffer = (): ConversationalTurnResult => {
+    const text = 'Tabela comercial ainda não disponibilizada. Para mais informações, entre em contato com a construtora.';
+    return {
+      responseText: text, handoff: false,
+      decision: {response_text: text, transfer_required: false, boundary_type: null, reason: 'Sem oferta comprovada',
+        context_summary: 'Aguardando tabela.', suggested_next_action: 'Consultar a construtora.'},
+      usage: null, retrievedKnowledgeCount: 0, retrievedKnowledge: [], systemPrompt: '',
+      propertyInfo: null, availableMedia: [], validatedMediaToSend: [], businessHoursContext: businessHours, leadContext: null,
+    };
+  };
+  if (await containsInformative(accountId, [propertyId,propertyInfo?.name,latestUserTurnText(messages)])) return noOffer();
+
   // 2b. Resolve the ad this conversation came from (Meta CTWA referral)
   // and scoped memories (GLOBAL/STYLE/PROPERTY/AD/CONVERSATION) — each
   // group fetched pre-filtered by its own scope+id (see memory.ts), never
@@ -1078,6 +1091,7 @@ export async function executeConversationalTurn(
 
   // 8. Parse Decision
   const decision = parseStructuredDecision(rawResult.text);
+  if (await containsInformative(accountId, decision.response_text)) return noOffer();
 
   // Deterministic Coherence Backstop:
   // If the assistant declared in text that it is transferring / delegating to the team,

@@ -1,3 +1,4 @@
+import { containsInformative } from '@/lib/match/offer-guard';
 import { NextResponse } from 'next/server'
 import { requireRole, toErrorResponse } from '@/lib/auth/account'
 import { sendTemplateMessage } from '@/lib/whatsapp/meta-api'
@@ -255,6 +256,7 @@ export async function POST(request: Request) {
 
       for (const variant of variants) {
         try {
+          if (await containsInformative(accountId, [template_name,resolvedTemplateRow,effectiveMessageParams,recipient.params])) throw new Error('Oferta não confirmada.');
           const result = await sendTemplateMessage({
             phoneNumberId: config.phone_number_id,
             accessToken,
