@@ -253,7 +253,9 @@ export function inventoryRowToProjectionRow(
   const rawStatusEnum = String(raw.status_enum || '').trim().toLowerCase();
   const isVendido = rawStatus === 'vendido' || rawStatusEnum === 'vendido';
   const isArquivado = rawStatus === 'arquivado' || rawStatusEnum === 'arquivado';
-  const isInativo = rawStatus === 'inativo' || rawStatusEnum === 'inativo';
+  const unavailable = new Set(['inativo', 'inativa', 'vendida', 'reservado', 'reservada',
+    'bloqueado', 'bloqueada', 'indisponivel', 'indisponível', 'alugado', 'alugada']);
+  const isInativo = unavailable.has(rawStatus) || unavailable.has(rawStatusEnum) || raw.oferta_esgotada === true;
   const isExplicitlyDeactivated =
     raw.ativo === false || Boolean(raw.desativado_em) || Boolean(raw.motivo_desativacao);
   const developmentWithoutUnits = Boolean(raw.is_development && (!hasUnitInventory || !hasAvailableUnit));

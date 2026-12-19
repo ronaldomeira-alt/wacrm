@@ -1157,3 +1157,50 @@ describe('Samá Hills em acompanhamento', () => {
     });
   }
 });
+
+// Integração opcional entre os dois checkouts. A rede é substituída pela rota local.
+describe.skipIf(!process.env.LIVVY_TEST_CHECKOUT)('Lotes da Livvy pela rota do WACRM', () => {
+  it.each([3, 200])('reconcilia %i fichas e absorve notificações repetidas', async size => {
+    const { pathToFileURL } = await import('node:url');
+    const { resolve } = await import('node:path');
+    const path = resolve(process.env.LIVVY_TEST_CHECKOUT!, 'api/_shared/match-tunnel-notify.js');
+    const { triggerWacrmMatchReconcile } = await import(/* @vite-ignore */ pathToFileURL(path).href);
+    const statuses = ['Ativo','Reservada','vendido','informativo','esgotado'];
+    const inventory = Array.from({length:size}, (_, i) => {
+      const status = statuses[i % statuses.length];
+      return invRow('dev-lote-' + i, {
+        status,
+        ...(status === 'informativo' ? {commercial_mode:status} : {}),
+        oferta_esgotada: status === 'esgotado',
+      });
+    });
+    const { db, tables, stats } = createDb({inventory_properties:inventory});
+    pushMocks.supabaseAdmin.mockReturnValue(db);
+    vi.stubEnv('WACRM_URL', 'http://wacrm.test');
+    vi.stubEnv('WACRM_OPERATIONAL_ACCOUNT_ID', accountId);
+    vi.stubEnv('TUNNEL_API_KEY', 'lote-teste-local');
+    const transport = vi.fn(async (url: string, init: RequestInit) => {
+      expect(url).toBe('http://wacrm.test/api/tunnel/v1/properties/sync');
+      return postTunnelSyncRoute(new Request(url, init));
+    });
+    vi.stubGlobal('fetch', transport);
+    try {
+      for (let offset=0; offset<size; offset+=8) {
+        const batch = inventory.slice(offset,offset+8);
+        const results = await Promise.all(batch.flatMap(row =>
+          [triggerWacrmMatchReconcile(row.property_id),triggerWacrmMatchReconcile(row.property_id)]));
+        expect(results.every(result => result.sent)).toBe(true);
+      }
+      expect(stats.selects.inventory_properties).toBe(size);
+      for (const [i,row] of inventory.entries()) {
+        const projection = tables.property_match_projections.find(
+          p => p.property_id === ensurePropertyUuid(String(row.property_id)));
+        if (statuses[i%5] === 'informativo') expect(projection).toBeUndefined();
+        else expect(projection?.status).toBe(i%5===0?'ativo':'inativo');
+      }
+    } finally {
+      vi.unstubAllGlobals();
+      vi.unstubAllEnvs();
+    }
+  });
+});
