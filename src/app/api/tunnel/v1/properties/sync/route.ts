@@ -1,3 +1,4 @@
+import {bounds} from '@/lib/match/commercial-range';
 import { NextResponse } from 'next/server';
 import { authenticateTunnelRequest, ensurePropertyUuid } from '@/lib/tunnel/auth';
 import { recalculateMatchesForProperty } from '@/lib/match/service';
@@ -43,7 +44,7 @@ export async function POST(request: Request) {
     neighborhood?: string;
     city?: string;
     price_min?: number | string;
-    price_max?: number | string;
+    price_max?: number | string | null;
     area_min?: number | string;
     area_max?: number | string;
     bedrooms_min?: number | string;
@@ -123,8 +124,14 @@ export async function POST(request: Request) {
 
   const { db, accountId } = ctx;
   const canonicalPropertyId = ensurePropertyUuid(body.property_id);
-  const priceMin = parseNum(body.price_min, 0) ?? 0;
-  const priceMax = parseNum(body.price_max, priceMin) ?? priceMin;
+  const check = await db.rpc('livvy_offer_blocked', {
+    p_account: accountId, p_id: canonicalPropertyId, p_name: null,
+  });
+  if (check.error || typeof check.data !== 'boolean') {
+    return NextResponse.json({ error: 'Estoque não confirmado' }, { status: 503 });
+  }
+  if (check.data) return NextResponse.json({ ignored: true, status: 'inativo' });
+  const {priceMin, priceMax} = bounds(body.price_min, body.price_max);
 
   const upsertData = {
     account_id: accountId,
@@ -146,7 +153,7 @@ export async function POST(request: Request) {
     features: Array.isArray(body.features) ? body.features : [],
     cover_url: body.cover_url || null,
     public_url: body.public_url || null,
-    status: body.status || 'ativo',
+    status: body.status === 'arquivado' ? 'arquivado' : priceMin > 0 ? body.status || 'ativo' : 'inativo',
     updated_at: new Date().toISOString(),
   };
 

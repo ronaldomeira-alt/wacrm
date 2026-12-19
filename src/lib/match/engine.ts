@@ -49,6 +49,10 @@ export function evaluateMatch(
     reasons: [],
   };
 
+  if (!Number.isFinite(property.priceMin) || property.priceMin <= 0) {
+    return eliminated('Sem preço de entrada confirmado', breakdown);
+  }
+
   // ------------------------------------------------------------
   // 1. CRITÉRIOS ELIMINATÓRIOS INEQUÍVOCOS
   // ------------------------------------------------------------
@@ -274,7 +278,7 @@ export function evaluateMatch(
       propMinAreaVal !== null &&
       propMinAreaVal < 38 &&
       property.priceMin > 0 &&
-      property.priceMin === property.priceMax
+      (property.priceMax <= 0 || property.priceMin === property.priceMax)
     ) {
       return eliminated(
         `Imóvel misto cujo preço cadastrado (R$ ${property.priceMin.toLocaleString('pt-BR')}) refere-se à unidade compacta de ${propMinAreaVal} m², sem valor confirmado para a planta de ${minRequiredBedrooms} quartos`,
@@ -318,7 +322,7 @@ export function evaluateMatch(
       propMinAreaVal !== null &&
       propMinAreaVal < targetAreaMin * 0.95 &&
       property.priceMin > 0 &&
-      property.priceMin === property.priceMax
+      (property.priceMax <= 0 || property.priceMin === property.priceMax)
     ) {
       return eliminated(
         `O preço cadastrado (R$ ${property.priceMin.toLocaleString('pt-BR')}) corresponde à unidade menor de ${propMinAreaVal} m², sem valor confirmado para a planta de ${targetAreaMin} m²+`,
@@ -355,7 +359,7 @@ export function evaluateMatch(
   }
 
   // 1.8 Preço e Orçamento (distinguindo limite inegociável de orçamento flexível de anúncio — Seção 5)
-  const entryPrice = property.priceMin > 0 ? property.priceMin : property.priceMax;
+  const entryPrice = property.priceMin > 0 ? property.priceMin : 0;
   if (profile.priceMax !== null && profile.priceMax > 0 && entryPrice > 0) {
     const clientBudget = profile.priceMax;
     // Se o cliente definiu teto absoluto inegociável

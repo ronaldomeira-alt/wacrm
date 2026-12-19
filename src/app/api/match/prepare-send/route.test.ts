@@ -1,4 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+vi.mock('@/lib/push/admin-client',()=>({supabaseAdmin:()=>({
+  rpc:async (method:string)=>method==='livvy_restricted_offers'
+   ? {data:[{id:'dev-386a5440ead832f5',pid:'0418c9bf-0000-426c-a1b2-c3d4e5f60000',names:['Samá Hills']}],error:null}
+   : {data:null,error:'unexpected method'},
+})}));
+
 
 const mocks = vi.hoisted(() => ({
   requireRole: vi.fn(),
@@ -224,6 +230,15 @@ describe('POST /api/match/prepare-send', () => {
     expect(res.status).toBe(404);
     const body = await res.json();
     expect(body.error).toContain('Conversa não localizada');
+  });
+
+  it('recusa o Samá Hills mesmo com projeção antiga ativa', async () => {
+    const id='dev-386a5440ead832f5';
+    setupTables({projection:[{property_id:id,title:'Samá Hills',status:'ativo'}]});
+    const res=await POST(new Request('http://localhost/api/match/prepare-send',{
+      method:'POST',body:JSON.stringify({lead_id:'lead-1',property_id:id})
+    }));
+    expect(res.status).toBe(409);
   });
 
   it('retorna 409 quando imóvel está indisponível no cadastro', async () => {

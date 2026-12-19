@@ -153,13 +153,17 @@ export async function POST(
     }
 
     // Validação de estoque/operação no banco para os imóveis selecionados (defesa em profundidade)
-    const propIds = selectedProperties.map((p) => p.propertyId);
-    const { data: projRows } = await supabase
+    const propIds = [...new Set(selectedProperties.map((p) => ensurePropertyUuid(p.propertyId)))];
+    const { data: projRows, error: stockError } = await supabase
       .from('property_match_projections')
       .select('property_id, status, operation')
       .eq('account_id', accountId)
       .in('property_id', propIds);
 
+    const confirmed = new Set((projRows ?? []).map(row => row.property_id));
+    if (stockError || propIds.some(id => !confirmed.has(id))) {
+      return bad('Disponibilidade não confirmada.', 422, { code: 'property_unavailable' });
+    }
     if (Array.isArray(projRows) && projRows.length > 0) {
       for (const proj of projRows as Array<Record<string, unknown>>) {
         const status = String(proj.status || '').toLowerCase();
@@ -282,7 +286,7 @@ export async function POST(
           ? body.button_url_suffix.trim()
           : extractPropertyUrlSlug(targetProp.publicUrl);
 
-      if (!buttonUrlSuffix) {
+      if (!buttonUrlSuffix || buttonUrlSuffix !== extractPropertyUrlSlug(targetProp.publicUrl)) {
         return bad(
           'Não foi possível extrair o identificador do link público do imóvel para o botão do template.',
           422,

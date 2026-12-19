@@ -1,3 +1,4 @@
+import {ensurePropertyUuid} from '@/lib/tunnel/auth';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { POST } from './route';
 
@@ -108,13 +109,11 @@ function makeDb(opts: {
         then: (resolve: (val: unknown) => void) => {
           if (table === 'property_match_projections') {
             return resolve({
-              data: [
-                {
-                  property_id: 'p-1',
+              data: ['p-1','p-2'].map(id => ({
+                  property_id: ensurePropertyUuid(id),
                   status: opts.projectionStatus ?? 'ativo',
                   operation: opts.projectionOperation ?? 'venda',
-                },
-              ],
+                })),
               error: null,
             });
           }
@@ -336,4 +335,17 @@ describe('POST /api/ai/suggestions/[id]/followup/send — Janela Aberta, Templat
     expect(res.status).toBe(500);
     expect(db.updates.filter((u) => u.table === 'ai_suggestions')).toHaveLength(0);
   });
+});
+
+it('recusa toda a seleção quando faltar confirmação de um imóvel', async()=>{
+  vi.clearAllMocks();
+  const db=makeDb({templateStatus:'APPROVED'});
+  mockRequireRole.mockResolvedValue({supabase:db,accountId:'acc-1',userId:'user-1'});
+  const res=await POST(new Request('http://localhost/api/ai/suggestions/sugg-1/followup/send',{
+    method:'POST',body:JSON.stringify({mode:'free',text:'Teste',selectedProperties:['p-1','p-3'].map(id=>({
+      propertyId:id,title:'A',operation:'venda',publicUrl:'https://livvy.com.br/imovel/'+id,
+    }))})
+  }),{params:Promise.resolve({id:'sugg-1'})});
+  expect(res.status).toBe(422);
+  expect(mockSendMessageToConversation).not.toHaveBeenCalled();
 });

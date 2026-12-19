@@ -1,3 +1,4 @@
+import { containsInformative } from '@/lib/match/offer-guard';
 import { NextResponse } from 'next/server';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { requireRole, toErrorResponse } from '@/lib/auth/account';
@@ -52,6 +53,9 @@ async function resolveActiveProperty(
   publicPageId: string | null;
   unavailable: boolean;
 }> {
+  if (await containsInformative(accountId,lookupIds)) {
+    return { property: null, rawPublicUrl: null, publicPageId: null, unavailable: true };
+  }
   const selectCols =
     'property_id, account_id, code, title, operation, property_type, neighborhood, city, price_min, price_max, area_min, bedrooms_min, bedrooms_max, delivery_status, delivery_deadline, features, cover_url, public_url, status';
 
@@ -106,6 +110,9 @@ async function resolveActiveProperty(
     }
   }
 
+  if (invData?.commercial_mode === 'informativo') {
+    return { property: null, rawPublicUrl: null, publicPageId: null, unavailable: true };
+  }
   if (row) {
     if (row.status !== 'ativo' || (row.operation && row.operation !== 'venda')) {
       return { property: null, rawPublicUrl: null, publicPageId: null, unavailable: true };

@@ -1,3 +1,4 @@
+import { containsInformative } from '@/lib/match/offer-guard';
 // ============================================================
 // Public-API broadcast core.
 //
@@ -76,6 +77,7 @@ interface PlannedRecipient {
 }
 
 export interface BroadcastPlan {
+  accountId: string;
   broadcastId: string;
   templateName: string;
   templateLanguage: string;
@@ -256,6 +258,7 @@ export async function createBroadcast(
   });
 
   return {
+    accountId,
     broadcastId: broadcast.id,
     templateName,
     templateLanguage,
@@ -386,6 +389,7 @@ export async function buildPlanForExistingCampaign(
   }
 
   return {
+    accountId,
     broadcastId: campaignId,
     templateName: campaign.template_name,
     templateLanguage: campaign.template_language,
@@ -440,6 +444,7 @@ export async function deliverBroadcast(
 
     for (const variant of variants) {
       try {
+        if (await containsInformative(plan.accountId, [plan.templateName, plan.templateRow, recipient.params])) throw new Error('Oferta não confirmada.');
         const result = await sendTemplateMessage({
           phoneNumberId: plan.phoneNumberId,
           accessToken: plan.accessToken,
