@@ -914,8 +914,9 @@ export async function executeConversationalTurn(
     }
   }
 
+  const unavailable = 'Tabela comercial ainda não disponibilizada. Para mais informações, entre em contato com a construtora.';
   const noOffer = (): ConversationalTurnResult => {
-    const text = 'Tabela comercial ainda não disponibilizada. Para mais informações, entre em contato com a construtora.';
+    const text = unavailable;
     return {
       responseText: text, handoff: false,
       decision: {response_text: text, transfer_required: false, boundary_type: null, reason: 'Sem oferta comprovada',
@@ -924,7 +925,18 @@ export async function executeConversationalTurn(
       propertyInfo: null, availableMedia: [], validatedMediaToSend: [], businessHoursContext: businessHours, leadContext: null,
     };
   };
-  if (await containsInformative(accountId, [propertyId,propertyInfo?.name,latestUserTurnText(messages)])) return noOffer();
+  // Perguntas de continuidade podem omitir o imóvel citado na troca anterior.
+  const turn = latestUserTurnText(messages);
+  // O vínculo do anúncio pode ser anterior ao assunto atual. Não dependa de
+  // uma lista de frases para reconhecer referências indiretas.
+  // O nome pode já ter saído do histórico curto. Preserve o aviso nas
+  // continuações até que a pessoa identifique o imóvel vinculado ao anúncio.
+  const previousReply = messages.filter(m => m.role === 'assistant').at(-1)?.content.trim();
+  const linkedName = propertyInfo?.name?.trim().toLocaleLowerCase('pt-BR');
+  const explicitReturn = linkedName && turn.toLocaleLowerCase('pt-BR').includes(linkedName);
+  if (previousReply === unavailable && !explicitReturn) return noOffer();
+  const context = messages.slice(-6).map(m => m.content);
+  if (await containsInformative(accountId, [propertyId,propertyInfo?.name,turn,...context])) return noOffer();
 
   // 2b. Resolve the ad this conversation came from (Meta CTWA referral)
   // and scoped memories (GLOBAL/STYLE/PROPERTY/AD/CONVERSATION) — each
@@ -1091,7 +1103,7 @@ export async function executeConversationalTurn(
 
   // 8. Parse Decision
   const decision = parseStructuredDecision(rawResult.text);
-  if (await containsInformative(accountId, decision.response_text)) return noOffer();
+  if (await containsInformative(accountId, [decision.response_text, decision.send_media])) return noOffer();
 
   // Deterministic Coherence Backstop:
   // If the assistant declared in text that it is transferring / delegating to the team,

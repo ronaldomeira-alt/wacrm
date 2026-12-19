@@ -144,7 +144,7 @@ export function buildDecisionSnapshot(args: {
     decidedStatus: args.decidedStatus,
     matchScore: Math.round(Number(args.matchScore) || 0),
     propertyPriceMin: Number(args.property?.priceMin ?? 0),
-    propertyPriceMax: Number(args.property?.priceMax ?? args.property?.priceMin ?? 0),
+    propertyPriceMax: Number(args.property?.priceMax ?? 0),
     propertyNeighborhood: String(args.property?.neighborhood || ''),
     propertyBedroomsMin: args.property?.bedroomsMin ?? null,
     propertyDeliveryStatus: args.property?.deliveryStatus || 'pronto',
@@ -204,8 +204,8 @@ export function evaluateMaterialReopen(args: {
     return { shouldReopen: false, reason: null };
   }
 
-  const newPrice = Number(args.property.priceMin || args.property.priceMax || 0);
-  const oldPrice = Number(snap.propertyPriceMin || snap.propertyPriceMax || 0);
+  const newPrice = Number(args.property.priceMin || 0);
+  const oldPrice = Number(snap.propertyPriceMin || 0);
 
   // Gatilho A: Redução relevante de preço do imóvel (>= 8%)
   if (oldPrice > 0 && newPrice > 0 && newPrice < oldPrice) {

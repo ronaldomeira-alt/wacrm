@@ -47,7 +47,7 @@ export function toPropertyProjection(
     neighborhood: String(prop.neighborhood || ''),
     city: String(prop.city || 'João Pessoa'),
     priceMin: Number(prop.price_min || 0),
-    priceMax: Number(prop.price_max || prop.price_min || 0),
+    priceMax: Number(prop.price_max || 0),
     bedroomsMin: prop.bedrooms_min != null ? Number(prop.bedrooms_min) : null,
     bedroomsMax: prop.bedrooms_max != null ? Number(prop.bedrooms_max) : null,
     areaMin: prop.area_min != null ? Number(prop.area_min) : null,

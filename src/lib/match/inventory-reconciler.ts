@@ -1,3 +1,4 @@
+import {inventoryBounds} from './commercial-range';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { ensurePropertyUuid } from '../tunnel/auth';
 import { isMatchRelevantProjectionChange } from './change-detection';
@@ -184,9 +185,7 @@ export function inventoryRowToProjectionRow(
       ? 'locacao'
       : 'venda';
 
-  const priceRange = (raw.price_range as { min?: number; max?: number } | null) || null;
-  const priceMin = Number(priceRange?.min ?? raw.price_from ?? raw.price ?? 0) || 0;
-  const priceMax = Number(priceRange?.max ?? raw.price_to ?? raw.price ?? priceMin) || priceMin;
+  const {priceMin, priceMax} = inventoryBounds(raw);
 
   const areaRange = (raw.area_range as { min?: number; max?: number } | null) || null;
   const areaMin =
@@ -262,6 +261,7 @@ export function inventoryRowToProjectionRow(
 
   // Regra de negócio: o catálogo do Match é exclusivo de VENDA.
   const isAtivo =
+    priceMin > 0 &&
     operation === 'venda' &&
     !isVendido &&
     !isArquivado &&

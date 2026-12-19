@@ -924,7 +924,7 @@ export async function applyMatchLifecycleAction(
           if (pRow) {
             propInfo = {
               priceMin: Number(pRow.price_min || 0),
-              priceMax: Number(pRow.price_max || pRow.price_min || 0),
+              priceMax: Number(pRow.price_max || 0),
               neighborhood: pRow.neighborhood || '',
               bedroomsMin: pRow.bedrooms_min,
               deliveryStatus: pRow.delivery_status || 'pronto',
@@ -1029,7 +1029,7 @@ export async function applyMatchLifecycleAction(
 }
 
 function pRowPrice(p: { price_min?: number | string | null; price_max?: number | string | null }): number {
-  return Number(p.price_max ?? p.price_min ?? 0);
+  return Number(p.price_max ?? 0);
 }
 
 function buildLifecycleUpdatePayload(

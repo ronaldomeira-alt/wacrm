@@ -626,6 +626,19 @@ describe('Property-specific response style instructions', () => {
     h.retrievePropertyKnowledge.mockResolvedValue([]);
   });
 
+  it('segue a conversa com anúncio anterior durante quatro perguntas',async()=>{
+    const messages: {role:'user'|'assistant',content:string}[]=[]
+    h.generateOpenAi.mockResolvedValue({text:JSON.stringify({response_text:'Há oferta por R$ 700 mil.',transfer_required:false,boundary_type:null,reason:null,context_summary:null,suggested_next_action:null}),usage:null})
+    for(const content of ['Samá Hills','Qual a entrada?', 'E as parcelas?', 'E o saldo?']){
+      messages.push({role:'user',content})
+      const result=await executeConversationalTurn({db:mockDbForProperty('prop-b','Residencial B',null),accountId:'acc-1',config:makeMockConfig(),propertyId:'prop-b',messages})
+      expect(result.responseText,content).toContain('Tabela comercial ainda não disponibilizada')
+      expect(result.validatedMediaToSend).toEqual([])
+      messages.push({role:'assistant',content:result.responseText})
+    }
+    expect(h.generateOpenAi).not.toHaveBeenCalled()
+  })
+
   it('loads and injects the selected property own style instructions into the system prompt', async () => {
     h.generateOpenAi.mockResolvedValueOnce({
       text: JSON.stringify({
@@ -664,6 +677,49 @@ describe('Property-specific response style instructions', () => {
     expect(result.validatedMediaToSend).toEqual([]);
     expect(result.usage).toBeNull();
   });
+
+  it.each([
+    'Samá Hills é compatível com seu orçamento.',
+    'Sama Hills tem 26 unidades disponíveis a partir de R$ 400.000.',
+    'Samá Hills rende 12% ao ano.',
+  ])('substitui afirmação comercial sem prova na saída da Clara (%s)',async response_text=>{
+    h.generateOpenAi.mockResolvedValue({
+      text: JSON.stringify({response_text,transfer_required:false,boundary_type:null,
+        reason:null,context_summary:null,suggested_next_action:null}), usage:null,
+    });
+    const result=await executeConversationalTurn({
+      db:mockDbForProperty('prop-b','Residencial B',null),accountId:'acc-1',
+      config:makeMockConfig(),propertyId:'prop-b',
+      messages:[{role:'user',content:'Qual empreendimento você recomenda?'}],
+    });
+    expect(result.responseText).toBe('Tabela comercial ainda não disponibilizada. Para mais informações, entre em contato com a construtora.');
+    expect(result.validatedMediaToSend).toEqual([]);
+    expect(result.handoff).toBe(false);
+    expect(result.retrievedKnowledge).toEqual([]);
+  });
+
+  it.each(['E quanto custa?', 'Qual a renda?', 'Tem quantos disponíveis?', 'Serve para mim?'])('protege pergunta indireta %s',async content=>{
+    const result=await executeConversationalTurn({
+      db:mockDbForProperty('prop-b','Residencial B',null),accountId:'acc-1',config:makeMockConfig(),
+      messages:[{role:'user',content:'Samá Hills'},{role:'assistant',content:'Posso explicar a situação da tabela.'},{role:'user',content}],
+    });
+    expect(result.responseText).toContain('Tabela comercial ainda não disponibilizada');
+    expect(result.validatedMediaToSend).toEqual([]);
+    expect(result.usage).toBeNull();
+  });
+
+  it.each(['Financia?', 'Entrada mínima?', 'Me envie o material.', 'Já saiu a tabela?'])(
+    'protege a conversa mesmo com anúncio anterior vinculado (%s)', async content => {
+      const result = await executeConversationalTurn({
+        db: mockDbForProperty('prop-b', 'Residencial B', null),
+        accountId: 'acc-1', config: makeMockConfig(), propertyId: 'prop-b',
+        messages: [{role:'user',content:'Sama Hills'}, {role:'user',content}],
+      });
+      expect(result.responseText).toContain('Tabela comercial ainda não disponibilizada');
+      expect(result.validatedMediaToSend).toEqual([]);
+      expect(h.generateOpenAi).not.toHaveBeenCalled();
+    },
+  );
 
   it('never leaks one property own style instructions into a turn for a different (or no) property', async () => {
     h.generateOpenAi.mockResolvedValue({
