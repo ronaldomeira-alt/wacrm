@@ -70,12 +70,25 @@ export function resolveInventoryAccountId(accountId: string): string {
   return sharedCatalogAccounts().includes(lowered) ? SHARED_INVENTORY_ACCOUNT_ID : normalized;
 }
 
-// R6: dedup curto por imóvel em memória, com teto de entradas (anti-DoS).
+// R6/R7: agrupamento curto por imóvel em memória, com teto de entradas (anti-DoS).
+// Substitui a supressão cega por janela: solicitações que chegam enquanto uma
+// reconciliação da mesma chave está em andamento marcam o grupo como "sujo" e aguardam
+// a líder, que reprocessa (com teto) até alcançar a última versão gravada. Solicitações
+// que chegam logo após a conclusão também executam de novo (custo de 1 leitura de 1 linha)
+// em vez de serem suprimidas, garantindo que a última atualização nunca seja perdida.
 const SURGICAL_DEDUP_WINDOW_MS = 1500;
 const SURGICAL_DEDUP_MAX_ENTRIES = 2000;
-const recentSurgicalRuns = new Map<string, number>();
-// R4 (QA O-03): dedup in-flight — chamadas concorrentes da mesma chave aguardam a líder.
-const inFlightSurgicalRuns = new Map<string, Promise<ReconcileInventoryResult>>();
+const SURGICAL_MAX_GROUPED_RERUNS = 4;
+
+interface SurgicalGroupState {
+  /** Promise da líder; nula quando não há execução em andamento. */
+  inFlight: Promise<ReconcileInventoryResult> | null;
+  /** Nova solicitação chegou durante a execução da líder (marcador de nova alteração). */
+  dirty: boolean;
+  lastRunAt: number;
+}
+
+const surgicalGroups = new Map<string, SurgicalGroupState>();
 
 function emptyDedupResult(): ReconcileInventoryResult {
   return {
@@ -95,24 +108,31 @@ function logSafeReconcileWarning(message: string, meta: Record<string, unknown>)
 }
 
 function pruneSurgicalDedup(now: number): void {
-  for (const [key, timestamp] of [...recentSurgicalRuns.entries()]) {
-    if (now - timestamp >= SURGICAL_DEDUP_WINDOW_MS) recentSurgicalRuns.delete(key);
+  for (const [key, group] of [...surgicalGroups.entries()]) {
+    if (group.inFlight) continue;
+    if (now - group.lastRunAt >= SURGICAL_DEDUP_WINDOW_MS) surgicalGroups.delete(key);
   }
-  while (recentSurgicalRuns.size > SURGICAL_DEDUP_MAX_ENTRIES) {
-    const oldest = recentSurgicalRuns.keys().next().value;
+  while (surgicalGroups.size > SURGICAL_DEDUP_MAX_ENTRIES) {
+    const oldest = surgicalGroups.keys().next().value;
     if (oldest === undefined) break;
-    recentSurgicalRuns.delete(oldest);
+    const oldestGroup = surgicalGroups.get(oldest);
+    if (oldestGroup?.inFlight) break;
+    surgicalGroups.delete(oldest);
   }
 }
 
-function wasRecentlyExecuted(key: string, now: number): boolean {
-  const timestamp = recentSurgicalRuns.get(key);
-  if (timestamp === undefined) return false;
-  if (now - timestamp >= SURGICAL_DEDUP_WINDOW_MS) {
-    recentSurgicalRuns.delete(key);
-    return false;
-  }
-  return true;
+// R7 (ciclo incremental): cursores por conta em memória (isolados por instância; o gate
+// persistente do background-sync garante um único executor por conta). Na ausência de
+// cursor confiável (cold start/reinício) ou de lacuna (falha parcial não avança o cursor),
+// o ciclo executa a revisão integral. O cursor avança somente após sucesso completo.
+const incrementalCursorByAccount = new Map<string, number>();
+const INCREMENTAL_OVERLAP_MS = 60_000;
+const INVENTORY_PAGE_SIZE = 500;
+
+function inventoryUpdatedAtMs(row: InventoryPropertyRawRow): number {
+  if (!row.updated_at) return 0;
+  const at = new Date(String(row.updated_at)).getTime();
+  return Number.isFinite(at) ? at : 0;
 }
 
 export interface InventoryPropertyRawRow {
@@ -337,6 +357,8 @@ export interface ReconcileInventoryResult {
   inventoryRowsRead?: number;
   /** Linhas lidas de `property_match_projections` (prova de escopo cirúrgico). */
   projectionRowsRead?: number;
+  /** true quando o ciclo do full-sweep usou delta incremental (R7) em vez da leitura integral. */
+  incremental?: boolean;
 }
 
 export interface ProjectionAction {
@@ -726,6 +748,12 @@ export async function reconcileInventoryWithProjections(
     suppressNotifications?: boolean;
     /** Modo cirúrgico (DEM-023 Etapa 3): reconcilia só este imóvel, sem cooldown global. */
     rawPropertyId?: string;
+    /**
+     * Ciclo incremental (R7): lê apenas as alterações desde o cursor com sobreposição,
+     * preservando a detecção de órfãos via catálogo completo de IDs e a revisão integral
+     * periódica. Sem cursor confiável, executa a revisão integral.
+     */
+    incremental?: boolean;
   }
 ): Promise<ReconcileInventoryResult> {
   // R3: o modo cirúrgico executa imediatamente e NÃO grava o watermark global.
@@ -735,15 +763,24 @@ export async function reconcileInventoryWithProjections(
     const now = Date.now();
     pruneSurgicalDedup(now);
 
-    // R6: primeiras chamadas iguais executam; duplicatas na janela curta não tocam o banco.
-    if (wasRecentlyExecuted(dedupKey, now)) {
-      return emptyDedupResult();
+    // R6/R7: primeiras chamadas executam; concorrentes aguardam a líder (agrupamento com
+    // marcador de nova alteração) em vez de supressão cega por janela.
+    let group = surgicalGroups.get(dedupKey);
+    if (!group) {
+      group = { inFlight: null, dirty: false, lastRunAt: 0 };
+      // Anti-DoS: não registra nova chave acima do teto (a execução continua normal).
+      if (surgicalGroups.size < SURGICAL_DEDUP_MAX_ENTRIES) {
+        surgicalGroups.set(dedupKey, group);
+      }
     }
+    group.lastRunAt = now;
 
-    // R4 (QA O-03): chamada concorrente da mesma chave aguarda a líder; nunca faz leitura/escrita dupla.
-    const inFlight = inFlightSurgicalRuns.get(dedupKey);
-    if (inFlight) {
-      const leaderResult = await inFlight;
+    // R4 (QA O-03): dedup in-flight — chamadas concorrentes da mesma chave aguardam a líder;
+    // nunca fazem leitura/escrita dupla. A chegada marca o grupo como sujo para a líder
+    // reprocessar e alcançar a última versão gravada.
+    if (group.inFlight) {
+      group.dirty = true;
+      const leaderResult = await group.inFlight;
       if (leaderResult.partial) {
         // Falha parcial sempre propaga 503 para quem esperou — nunca um falso 200 OK.
         return { ...leaderResult };
@@ -751,27 +788,45 @@ export async function reconcileInventoryWithProjections(
       return emptyDedupResult();
     }
 
-    const runPromise = reconcileSingleInventoryProperty(db, accountId, rawPropertyId, {
-      suppressNotifications: options.suppressNotifications,
-    });
+    const runLoop = (async (): Promise<ReconcileInventoryResult> => {
+      let result: ReconcileInventoryResult | null = null;
+      let reruns = 0;
+      for (;;) {
+        group.dirty = false;
+        result = await reconcileSingleInventoryProperty(db, accountId, rawPropertyId, {
+          suppressNotifications: options.suppressNotifications,
+        });
+        // Falha parcial não entra no dedup: o retry do chamador (após 503) precisa executar de novo.
+        if (result.partial) break;
 
-    // Anti-DoS: não registra nova chave acima do teto (a execução continua normal).
-    if (inFlightSurgicalRuns.size < SURGICAL_DEDUP_MAX_ENTRIES) {
-      inFlightSurgicalRuns.set(dedupKey, runPromise);
-    }
-
-    try {
-      const result = await runPromise;
-      // Falha parcial não entra no dedup: o retry do chamador (após 503) precisa executar de novo.
-      if (!result.partial) {
-        recentSurgicalRuns.set(dedupKey, Date.now());
-        pruneSurgicalDedup(Date.now());
+        if (!group.dirty) break;
+        if (reruns < SURGICAL_MAX_GROUPED_RERUNS) {
+          reruns += 1;
+          // Reprocessa imediatamente para alcançar a última versão gravada durante a execução.
+          continue;
+        }
+        logSafeReconcileWarning('Grupo de reconciliação cirúrgica saturado; última drenagem.', {
+          accountId,
+          rawPropertyId,
+          reruns,
+        });
+        result = await reconcileSingleInventoryProperty(db, accountId, rawPropertyId, {
+          suppressNotifications: options.suppressNotifications,
+        });
+        group.dirty = false;
+        break;
       }
       return result;
+    })();
+
+    group.inFlight = runLoop;
+    try {
+      return await runLoop;
     } finally {
       // Remoção garantida mesmo em exceção; nunca remove uma promise de outra execução.
-      if (inFlightSurgicalRuns.get(dedupKey) === runPromise) {
-        inFlightSurgicalRuns.delete(dedupKey);
+      if (group.inFlight === runLoop) {
+        group.inFlight = null;
+        group.lastRunAt = Date.now();
       }
     }
   }
@@ -795,6 +850,8 @@ export async function reconcileInventoryWithProjections(
   let archivedContactMatchesCleaned = 0;
   let inventoryRowsRead = 0;
   let projectionRowsRead = 0;
+  let maxUpdatedAtMs = 0;
+  let incremental = false;
 
   try {
     // 1. Higieniza matches 'novo' pertencentes a leads que já estão arquivados ou pausados
@@ -864,20 +921,57 @@ export async function reconcileInventoryWithProjections(
     }
 
     const inventoryAccountId = resolveInventoryAccountId(accountId);
-    const [{ data: invRows, error: invErr }, { data: projRows, error: projErr }] = await Promise.all([
-      // R1: o full-sweep lê apenas o catálogo do dono real (compartilhado só para contas vinculadas).
-      invTable
+
+    // R7: com cursor confiável por conta, o ciclo incremental lê apenas as alterações
+    // desde o cursor (com sobreposição contra relógios e empates), paginadas por
+    // updated_at/property_id com limite superior estável. Sem cursor (cold start/
+    // reinício), executa a revisão integral paginada. O cursor só avança após sucesso.
+    incremental = options?.incremental === true && incrementalCursorByAccount.has(accountId);
+    const cursorMs = incremental ? (incrementalCursorByAccount.get(accountId) || 0) : 0;
+    const lowerMs = incremental ? cursorMs - INCREMENTAL_OVERLAP_MS : undefined;
+    const upperMs = incremental ? Date.now() : undefined;
+
+    const invRows: InventoryPropertyRawRow[] = [];
+    let invErr: { message: string } | null = null;
+
+    for (let offset = 0; ; offset += INVENTORY_PAGE_SIZE) {
+      let query = invTable
         .select('property_id, account_id, property_data, updated_at')
-        .eq('account_id', inventoryAccountId),
-      db
-        .from('property_match_projections')
-        .select(PROJECTION_SELECT_COLUMNS)
-        .eq('account_id', accountId),
-    ]);
-    inventoryRowsRead = invRows?.length ?? 0;
+        .eq('account_id', inventoryAccountId);
+      if (lowerMs !== undefined) {
+        query = query.gte('updated_at', new Date(lowerMs).toISOString());
+      }
+      if (upperMs !== undefined) {
+        query = query.lte('updated_at', new Date(upperMs).toISOString());
+      }
+      const { data: page, error: pageErr } = await query
+        .order('updated_at', { ascending: true })
+        .order('property_id', { ascending: true })
+        .range(offset, offset + INVENTORY_PAGE_SIZE - 1);
+      if (pageErr) {
+        invErr = pageErr;
+        break;
+      }
+      const chunk = (page || []) as InventoryPropertyRawRow[];
+      for (const row of chunk) {
+        const at = inventoryUpdatedAtMs(row);
+        if (at > maxUpdatedAtMs) maxUpdatedAtMs = at;
+      }
+      invRows.push(...chunk);
+      if (chunk.length < INVENTORY_PAGE_SIZE) break;
+    }
+    inventoryRowsRead = invRows.length;
+
+    // R1: projeções estritamente deste accountId (destinatário), nunca do catálogo.
+    const { data: projRows, error: projErr } = await db
+      .from('property_match_projections')
+      .select(PROJECTION_SELECT_COLUMNS)
+      .eq('account_id', accountId);
     projectionRowsRead = projRows?.length ?? 0;
 
-    if (invErr || projErr || !invRows || invRows.length === 0) {
+    // Delta vazio é normal no ciclo incremental (o drift pode ter sido consumido por
+    // outra instância); na revisão integral, catálogo vazio continua sendo anomalia.
+    if (invErr || projErr || (!incremental && invRows.length === 0)) {
       return {
         executed: true,
         partial: true,
@@ -930,6 +1024,44 @@ export async function reconcileInventoryWithProjections(
     const propertiesToRecalculate: Array<{ propertyId: string; isRecentUpdate: boolean }> = [];
     const seenPropertyIds = new Set<string>();
     const infoIds = new Set<string>();
+
+    // R7: no ciclo incremental, confere o catálogo INTEIRO paginado (apenas IDs, sem
+    // property_data) antes de desativar órfãos — nunca inferir órfãos a partir do delta,
+    // de erro, de delta vazio ou de página incompleta.
+    if (incremental) {
+      let idScanOk = true;
+      for (let offset = 0; ; offset += INVENTORY_PAGE_SIZE) {
+        const { data: idPage, error: idErr } = await invTable
+          .select('property_id')
+          .eq('account_id', inventoryAccountId)
+          .order('property_id', { ascending: true })
+          .range(offset, offset + INVENTORY_PAGE_SIZE - 1);
+        if (idErr) {
+          idScanOk = false;
+          break;
+        }
+        const idChunk = (idPage || []) as Array<{ property_id: string }>;
+        // As projeções usam o UUID canônico; normalizar antes de comparar com existingMap.
+        for (const row of idChunk) seenPropertyIds.add(ensurePropertyUuid(String(row.property_id)));
+        if (idChunk.length < INVENTORY_PAGE_SIZE) break;
+      }
+      if (!idScanOk) {
+        logSafeReconcileWarning('Falha na conferência do catálogo (IDs); ciclo abortado', {
+          accountId,
+          stage: 'read_inventory_ids',
+        });
+        return {
+          executed: true,
+          partial: true,
+          upsertedProjections,
+          deactivatedOrphans,
+          recalculatedProperties,
+          archivedContactMatchesCleaned,
+          inventoryRowsRead,
+          projectionRowsRead,
+        };
+      }
+    }
 
     for (const inv of invRows as InventoryPropertyRawRow[]) {
       // Ausente do conjunto ativo: desativa eventual projeção anterior, sem inserir outra.
@@ -1036,6 +1168,13 @@ export async function reconcileInventoryWithProjections(
     };
   }
 
+  // R7: o cursor isolado por conta só avança após sucesso completo do ciclo.
+  // A revisão integral (cold start/periódica) também alimenta o cursor para que os
+  // ciclos seguintes possam usar o delta incremental.
+  if (maxUpdatedAtMs > 0) {
+    incrementalCursorByAccount.set(accountId, maxUpdatedAtMs);
+  }
+
   return {
     executed: true,
     upsertedProjections,
@@ -1044,16 +1183,18 @@ export async function reconcileInventoryWithProjections(
     archivedContactMatchesCleaned,
     inventoryRowsRead,
     projectionRowsRead,
+    ...(options?.incremental === true ? { incremental } : {}),
   };
 }
 
 export function resetInventoryReconcileWatermark(accountId?: string): void {
   if (accountId) {
     lastReconcileByAccount.delete(accountId);
+    incrementalCursorByAccount.delete(accountId);
   } else {
     lastReconcileByAccount.clear();
+    incrementalCursorByAccount.clear();
   }
-  recentSurgicalRuns.clear();
-  inFlightSurgicalRuns.clear();
+  surgicalGroups.clear();
   lastInvalidSharedEnvValue = null;
 }
