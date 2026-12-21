@@ -30,6 +30,10 @@ export const API_SCOPES = [
   // section 10).
   'campaigns:read',
   'campaigns:write',
+  // Widget Scriptable — leitura exclusiva dos indicadores agregados
+  // (sem contatos, telefones, mensagens ou IDs). Chave individual e
+  // revogável; não abre nenhuma outra rota da API pública.
+  'widget:read',
 ] as const;
 
 export type ApiScope = (typeof API_SCOPES)[number];
@@ -45,6 +49,7 @@ export const SCOPE_DESCRIPTIONS: Record<ApiScope, string> = {
   'webhooks:manage': 'Register and manage outbound event webhooks',
   'campaigns:read': 'List campaigns, recipients, and a lead’s campaign history',
   'campaigns:write': 'Create campaigns and add recipients (cannot send — needs broadcasts:send)',
+  'widget:read': 'Read aggregated widget indicators without personal data',
 };
 
 /** Type-narrow an unknown value into a valid `ApiScope`. */

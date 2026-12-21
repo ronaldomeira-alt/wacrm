@@ -203,6 +203,10 @@ export const RATE_LIMITS = {
   audioTelemetry: { limit: 60, windowMs: 60_000 },
   /** Read-only WhatsApp send reconciliation checks (`GET /api/whatsapp/send/reconcile`). */
   audioReconcile: { limit: 120, windowMs: 60_000 },
+  /** Widget Scriptable (`GET /api/v1/widget/summary`), per API key.
+   *  30/min = 2x do refresh preferencial de 5 min, com margem para
+   *  aberturas manuais e limite contra loops acidentais. */
+  widgetSummary: { limit: 30, windowMs: 60_000 },
 } as const;
 
 /** Test-only helper. Clears the in-memory state so unit tests don't
