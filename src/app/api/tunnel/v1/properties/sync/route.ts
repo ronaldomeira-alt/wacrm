@@ -98,9 +98,11 @@ export async function POST(request: Request) {
     }
 
     // R3: sem property_id, mantém o full-sweep de compatibilidade respeitando o cooldown.
+    // R7: com cursor confiável usa delta incremental; sem cursor executa revisão integral.
     const reconcileStats = await reconcileInventoryWithProjections(ctx.db, ctx.accountId, {
       force: false,
       maxPropertiesToRecalculate: 25,
+      incremental: true,
     });
     return NextResponse.json({
       success: true,

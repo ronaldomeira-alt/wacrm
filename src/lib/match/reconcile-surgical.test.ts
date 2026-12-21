@@ -571,8 +571,8 @@ describe('R4 — guarda de UUID canônico contra desativação acidental', () =>
   });
 });
 
-describe('R6 — dedup curto em memória', () => {
-  it('primeira executa, segunda é deduplicada sem leituras, outro id e após a janela executam', async () => {
+describe('R6/R7 — agrupamento curto por imóvel (sem supressão cega)', () => {
+  it('primeira executa; duplicata sequencial na janela reexecuta (captura a última versão); outro id e após a janela executam', async () => {
     const db = createDb(baseSeed({ property_match_projections: [] }));
     const spy = vi.spyOn(Date, 'now').mockReturnValue(1_000_000);
 
@@ -580,10 +580,12 @@ describe('R6 — dedup curto em memória', () => {
     expect(first.executed).toBe(true);
     const selectsAfterFirst = db.stats.selects.inventory_properties;
 
+    // Nova solicitação dentro da janela curta NÃO é suprimida: reexecuta para alcançar
+    // a última versão gravada (a supressão cega permitia perder a atualização final).
     const duplicate = await reconcileInventoryWithProjections(db.db, accountId, { rawPropertyId: rawId });
-    expect(duplicate.executed).toBe(false);
-    expect(duplicate.deduplicated).toBe(true);
-    expect(db.stats.selects.inventory_properties).toBe(selectsAfterFirst);
+    expect(duplicate.executed).toBe(true);
+    expect(duplicate.deduplicated).toBeUndefined();
+    expect(db.stats.selects.inventory_properties).toBe((selectsAfterFirst || 0) + 1);
 
     const otherProperty = await reconcileInventoryWithProjections(db.db, accountId, {
       rawPropertyId: betaRawId,
@@ -595,6 +597,47 @@ describe('R6 — dedup curto em memória', () => {
     expect(afterWindow.executed).toBe(true);
     expect(afterWindow.deduplicated).toBeUndefined();
     spy.mockRestore();
+  });
+
+  it('rajada durante a execução agrupa e a líder alcança a última versão gravada', async () => {
+    const db = createDb(baseSeed({ property_match_projections: [] }));
+    let releaseRecalc!: () => void;
+    const recalcGate = new Promise<undefined>((resolve) => {
+      releaseRecalc = () => resolve(undefined);
+    });
+    recalcMock.mockImplementationOnce(() => recalcGate);
+
+    const leaderPromise = reconcileInventoryWithProjections(db.db, accountId, {
+      rawPropertyId: rawId,
+    });
+    // Deixa a líder ler a versão v1 e suspender no recálculo (gate), sem resolver.
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 0);
+    });
+
+    // Enquanto a líder está em andamento (recalc bloqueado), uma nova escrita muda o imóvel
+    // e um novo disparo chega — o marcador de nova alteração deve forçar reprocessamento.
+    const alphaRow = db.tables.inventory_properties[0];
+    const alphaPd = alphaRow.property_data as Row;
+    alphaRow.property_data = {
+      ...alphaPd,
+      price: 999000,
+      title: 'Alpha v2',
+    };
+    const followerPromise = reconcileInventoryWithProjections(db.db, accountId, {
+      rawPropertyId: rawId,
+    });
+    releaseRecalc();
+    const [leader, follower] = await Promise.all([leaderPromise, followerPromise]);
+
+    expect(leader.executed).toBe(true);
+    expect(follower.executed).toBe(false);
+    expect(follower.deduplicated).toBe(true);
+    const projection = db.tables.property_match_projections.find((row) => row.property_id === uuid);
+    expect(projection?.price_min).toBe(999000);
+    expect(projection?.title).toBe('Alpha v2');
+    expect(db.stats.selects.inventory_properties).toBe(2);
+    expect(recalcMock).toHaveBeenCalledTimes(2);
   });
 });
 
@@ -814,7 +857,7 @@ describe('R1 — falhas de escrita no modo cirúrgico marcam partial e permitem 
 });
 
 describe('R4 — dedup in-flight por accountId:rawPropertyId', () => {
-  it('duas chamadas simultâneas da mesma chave fazem 1 leitura e 1 escrita', async () => {
+  it('duas chamadas simultâneas da mesma chave aguardam a líder; a líder reprocessa 1x e faz 1 escrita', async () => {
     const db = createDb(baseSeed({ property_match_projections: [] }));
 
     const [leader, follower] = await Promise.all([
@@ -826,7 +869,9 @@ describe('R4 — dedup in-flight por accountId:rawPropertyId', () => {
     expect(follower.executed).toBe(false);
     expect(follower.deduplicated).toBe(true);
     expect(follower.inventoryRowsRead).toBe(0);
-    expect(db.stats.selects.inventory_properties).toBe(1);
+    // 1 leitura da execução inicial + 1 reprocessamento do marcador de nova alteração
+    // (a segunda chegada ocorreu durante a execução da líder).
+    expect(db.stats.selects.inventory_properties).toBe(2);
     expect(
       db.tables.property_match_projections.filter((row) => row.property_id === uuid)
     ).toHaveLength(1);
@@ -874,7 +919,7 @@ describe('R4 — dedup in-flight por accountId:rawPropertyId', () => {
     expect(retry.upsertedProjections).toBe(1);
   });
 
-  it('poda o Map de dedup no teto de 2000 entradas', async () => {
+  it('poda o Map de agrupamento no teto de 2000 entradas', async () => {
     const spy = vi.spyOn(Date, 'now').mockReturnValue(9_000_000);
     const db = createDb(baseSeed({ property_match_projections: [] }));
 
@@ -885,6 +930,7 @@ describe('R4 — dedup in-flight por accountId:rawPropertyId', () => {
         });
       }
 
+      // Sem supressão cega: dentro da janela as chaves conhecidas reexecutam normalmente.
       const oldest = await reconcileInventoryWithProjections(db.db, accountId, {
         rawPropertyId: 'dev-bulk-0',
       });
@@ -894,8 +940,8 @@ describe('R4 — dedup in-flight por accountId:rawPropertyId', () => {
       const newest = await reconcileInventoryWithProjections(db.db, accountId, {
         rawPropertyId: 'dev-bulk-2000',
       });
-      expect(newest.executed).toBe(false);
-      expect(newest.deduplicated).toBe(true);
+      expect(newest.executed).toBe(true);
+      expect(newest.deduplicated).toBeUndefined();
     } finally {
       spy.mockRestore();
     }

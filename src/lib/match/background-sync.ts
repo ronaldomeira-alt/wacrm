@@ -122,6 +122,10 @@ async function runGateCycle(
       force: true,
       maxPropertiesToRecalculate: options.maxPropertiesToRecalculate,
       suppressNotifications: options.suppressNotifications,
+      // R7: ciclos de drift usam delta incremental (com revisão integral periódica
+      // preservada no `periodicFullDue`); sem cursor confiável o reconciliador cai
+      // sozinho na revisão integral.
+      incremental: !periodicFullDue,
     });
 
     const partial = Boolean(reconcile.partial);
