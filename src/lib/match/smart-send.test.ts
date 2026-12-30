@@ -100,6 +100,21 @@ function fakeDbWithMessages(rows: Array<{ sender_type: string; content_type: str
 }
 
 describe('resolveValidatedPublicPropertyUrl', () => {
+  it('usa https://livvy.com.br como host público padrão quando baseUrl e env não são informados', () => {
+    const prevEnv = process.env.NEXT_PUBLIC_PUBLIC_APP_URL;
+    delete process.env.NEXT_PUBLIC_PUBLIC_APP_URL;
+    try {
+      expect(resolveValidatedPublicPropertyUrl(null, 'dev-1412910d3fb083f1').url).toBe(
+        'https://livvy.com.br/imovel/dev-1412910d3fb083f1'
+      );
+      expect(resolveValidatedPublicPropertyUrl('/imovel/dev-1412910d3fb083f1', null).url).toBe(
+        'https://livvy.com.br/imovel/dev-1412910d3fb083f1'
+      );
+    } finally {
+      if (prevEnv !== undefined) process.env.NEXT_PUBLIC_PUBLIC_APP_URL = prevEnv;
+    }
+  });
+
   it('resolve path relativo /imovel/... usando o host público padrão', () => {
     const res = resolveValidatedPublicPropertyUrl('/imovel/live-park-bessa', null, 'https://ronaldomeira.com.br');
     expect(res.url).toBe('https://ronaldomeira.com.br/imovel/live-park-bessa');

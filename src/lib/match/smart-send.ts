@@ -91,7 +91,7 @@ export interface SelectApprovedMatchTemplateResult {
   usedHistoryCount: number;
 }
 
-const DEFAULT_PUBLIC_HOST = 'https://ronaldomeira.com.br';
+const DEFAULT_PUBLIC_HOST = 'https://livvy.com.br';
 
 const INTERNAL_APP_PREFIXES = [
   '/dashboard',
