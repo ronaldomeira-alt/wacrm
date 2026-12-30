@@ -45,22 +45,75 @@ export function resolveResponderColor(
  * based on the most recent message's sender — that flips every time a
  * different teammate replies, which is exactly the bug this fixes.
  */
+const ASSIGNED_AGENT_PAGE_SIZE = 1000;
+
 export async function fetchAssignedAgentMap(
   db: SupabaseClient,
 ): Promise<Map<string, string>> {
-  const { data, error } = await db
-    .from("conversations")
-    .select("id, assigned_agent_id")
-    .not("assigned_agent_id", "is", null);
-  if (error) throw error;
   const map = new Map<string, string>();
-  for (const row of (data ?? []) as {
-    id: string;
-    assigned_agent_id: string;
-  }[]) {
-    map.set(row.id, row.assigned_agent_id);
+  let from = 0;
+
+  while (true) {
+    const { data, error } = await db
+      .from("conversations")
+      .select("id, assigned_agent_id")
+      .not("assigned_agent_id", "is", null)
+      .order("id", { ascending: true })
+      .range(from, from + ASSIGNED_AGENT_PAGE_SIZE - 1);
+    if (error) throw error;
+
+    const rows = (data ?? []) as {
+      id: string;
+      assigned_agent_id: string;
+    }[];
+    for (const row of rows) {
+      map.set(row.id, row.assigned_agent_id);
+    }
+
+    if (rows.length < ASSIGNED_AGENT_PAGE_SIZE) break;
+    from += ASSIGNED_AGENT_PAGE_SIZE;
   }
+
   return map;
+}
+
+/**
+ * Reconciles a single conversation's `assigned_agent_id` (from realtime
+ * INSERT/UPDATE or single-row hydration) into `assignedAgentMap`, returning
+ * the original Map reference when unchanged to avoid unnecessary re-renders.
+ */
+export function syncAssignedAgentInMap(
+  prev: Map<string, string>,
+  conversationId: string,
+  assignedAgentId: string | null | undefined,
+): Map<string, string> {
+  const normalized = assignedAgentId || undefined;
+  if (prev.get(conversationId) === normalized) return prev;
+  const next = new Map(prev);
+  if (normalized) next.set(conversationId, normalized);
+  else next.delete(conversationId);
+  return next;
+}
+
+/**
+ * Merges freshly loaded conversations' `assigned_agent_id` values into
+ * `assignedAgentMap` without dropping entries for conversations outside the
+ * loaded window (e.g. mobile's top-50 list).
+ */
+export function mergeLoadedAssignedAgents(
+  prev: Map<string, string>,
+  conversations: ReadonlyArray<{ id: string; assigned_agent_id?: string | null }>,
+): Map<string, string> {
+  let next: Map<string, string> | null = null;
+  for (const conv of conversations) {
+    const incoming = conv.assigned_agent_id || undefined;
+    const current = (next ?? prev).get(conv.id);
+    if (current === incoming) continue;
+    if (!next) next = new Map(prev);
+    if (incoming) next.set(conv.id, incoming);
+    else next.delete(conv.id);
+  }
+  return next ?? prev;
 }
 
 /**

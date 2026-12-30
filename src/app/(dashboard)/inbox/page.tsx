@@ -9,7 +9,11 @@ import {
   normalizeConversation,
 } from "@/lib/inbox/conversations";
 import type { Conversation, Message, Contact, ConversationStatus, Profile } from "@/types";
-import { fetchAssignedAgentMap } from "@/lib/responder-color";
+import {
+  fetchAssignedAgentMap,
+  mergeLoadedAssignedAgents,
+  syncAssignedAgentInMap,
+} from "@/lib/responder-color";
 import { useRealtime } from "@/hooks/use-realtime";
 import { useAuth } from "@/hooks/use-auth";
 import { ConversationList } from "@/components/inbox/conversation-list";
@@ -367,6 +371,9 @@ function InboxPageInner() {
           setConversations((prev) =>
             mergeHydratedConversation(prev, fetched, getPlatformProfile())
           );
+          setAssignedAgentMap((prev) =>
+            syncAssignedAgentInMap(prev, fetched.id, fetched.assigned_agent_id)
+          );
           return fetched;
         } finally {
           hydratingConvPromisesRef.current.delete(convId);
@@ -540,6 +547,11 @@ function InboxPageInner() {
       const conv = event.new;
 
       if (event.eventType === "INSERT") {
+        if ("assigned_agent_id" in conv) {
+          setAssignedAgentMap((prev) =>
+            syncAssignedAgentInMap(prev, conv.id, conv.assigned_agent_id)
+          );
+        }
         if (!knownConvIdsRef.current.has(conv.id)) {
           knownConvIdsRef.current.add(conv.id);
           setConversations((prev) =>
@@ -550,6 +562,11 @@ function InboxPageInner() {
       }
 
       if (event.eventType === "UPDATE") {
+        if ("assigned_agent_id" in conv) {
+          setAssignedAgentMap((prev) =>
+            syncAssignedAgentInMap(prev, conv.id, conv.assigned_agent_id)
+          );
+        }
         setConversations((prev) => {
           const res = applyConversationUpdate(
             prev,
@@ -786,6 +803,7 @@ function InboxPageInner() {
   const handleConversationsLoaded = useCallback(
     (loaded: Conversation[]) => {
       setConversations(loaded);
+      setAssignedAgentMap((prev) => mergeLoadedAssignedAgents(prev, loaded));
       // Fast-path: if the initial list already contains `?c=<id>`, select it immediately
       if (
         deepLinkConvId &&
