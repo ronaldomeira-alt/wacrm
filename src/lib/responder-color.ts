@@ -36,91 +36,90 @@ export function resolveResponderColor(
 }
 
 /**
- * Conversation id → user id of the conversation's persistently assigned
- * agent (`conversations.assigned_agent_id`), for every conversation the
- * caller's RLS allows. This is the CRM's one durable "who owns this
- * lead" field — set on whichever agent replies first (see
- * `sendMessageToConversation`) and only ever changed afterward by a
- * manual transfer via the existing "Atribuir" UI. Deliberately NOT
- * based on the most recent message's sender — that flips every time a
- * different teammate replies, which is exactly the bug this fixes.
+ * Single source of truth for resolving a responder indicator color from a
+ * conversation's `assigned_agent_id` and the account's team `profiles`.
+ * Used directly by Inbox rows (which already carry `conv.assigned_agent_id`)
+ * and indirectly by Pipeline cards via {@link colorForConversation}.
  */
-const ASSIGNED_AGENT_PAGE_SIZE = 1000;
+export function colorForAssignedAgent(
+  assignedAgentId: string | null | undefined,
+  profiles: Profile[],
+): ResponderColor {
+  if (!assignedAgentId) return "gray";
+  const profile = profiles.find((p) => p.user_id === assignedAgentId);
+  return resolveResponderColor(profile);
+}
 
-export async function fetchAssignedAgentMap(
+/**
+ * Batch size for `.in("id", chunk)` lookups so PostgREST query strings stay
+ * well within URL length limits even when a Pipeline board has many deals.
+ */
+const CONVERSATION_ID_BATCH_SIZE = 200;
+
+/**
+ * Loads `conversations.assigned_agent_id` ONLY for the given `conversationIds`
+ * (deduplicated, in indexed primary-key batches). Never scans the full
+ * `conversations` table, so query cost and memory stay strictly proportional
+ * to the items currently rendered (e.g. active deals on a Pipeline board),
+ * regardless of whether the database has 1,000 or 100,000+ conversations.
+ */
+export async function fetchAssignedAgentMapForConversations(
   db: SupabaseClient,
+  conversationIds: ReadonlyArray<string | null | undefined>,
 ): Promise<Map<string, string>> {
+  const uniqueIds = Array.from(
+    new Set(
+      conversationIds.filter(
+        (id): id is string => typeof id === "string" && id.length > 0,
+      ),
+    ),
+  );
   const map = new Map<string, string>();
-  let from = 0;
+  if (uniqueIds.length === 0) return map;
 
-  while (true) {
+  for (let i = 0; i < uniqueIds.length; i += CONVERSATION_ID_BATCH_SIZE) {
+    const batch = uniqueIds.slice(i, i + CONVERSATION_ID_BATCH_SIZE);
     const { data, error } = await db
       .from("conversations")
       .select("id, assigned_agent_id")
-      .not("assigned_agent_id", "is", null)
-      .order("id", { ascending: true })
-      .range(from, from + ASSIGNED_AGENT_PAGE_SIZE - 1);
+      .in("id", batch)
+      .not("assigned_agent_id", "is", null);
     if (error) throw error;
 
-    const rows = (data ?? []) as {
+    for (const row of (data ?? []) as {
       id: string;
       assigned_agent_id: string;
-    }[];
-    for (const row of rows) {
+    }[]) {
       map.set(row.id, row.assigned_agent_id);
     }
-
-    if (rows.length < ASSIGNED_AGENT_PAGE_SIZE) break;
-    from += ASSIGNED_AGENT_PAGE_SIZE;
   }
 
   return map;
 }
 
 /**
- * Reconciles a single conversation's `assigned_agent_id` (from realtime
- * INSERT/UPDATE or single-row hydration) into `assignedAgentMap`, returning
- * the original Map reference when unchanged to avoid unnecessary re-renders.
+ * Optimistically applies first-responder ownership to a loaded conversation
+ * list when a human agent sends a message. Mirrors the server-side
+ * `UPDATE ... WHERE assigned_agent_id IS NULL` rule: never overwrites an
+ * existing `assigned_agent_id`, and returns the original array reference when
+ * nothing changed to avoid unnecessary re-renders.
  */
-export function syncAssignedAgentInMap(
-  prev: Map<string, string>,
-  conversationId: string,
-  assignedAgentId: string | null | undefined,
-): Map<string, string> {
-  const normalized = assignedAgentId || undefined;
-  if (prev.get(conversationId) === normalized) return prev;
-  const next = new Map(prev);
-  if (normalized) next.set(conversationId, normalized);
-  else next.delete(conversationId);
+export function applyFirstResponderToConversations<
+  T extends { id: string; assigned_agent_id?: string | null },
+>(conversations: T[], conversationId: string, senderId: string): T[] {
+  const idx = conversations.findIndex((c) => c.id === conversationId);
+  if (idx === -1) return conversations;
+  if (conversations[idx].assigned_agent_id) return conversations;
+  const next = conversations.slice();
+  next[idx] = { ...conversations[idx], assigned_agent_id: senderId };
   return next;
 }
 
 /**
- * Merges freshly loaded conversations' `assigned_agent_id` values into
- * `assignedAgentMap` without dropping entries for conversations outside the
- * loaded window (e.g. mobile's top-50 list).
- */
-export function mergeLoadedAssignedAgents(
-  prev: Map<string, string>,
-  conversations: ReadonlyArray<{ id: string; assigned_agent_id?: string | null }>,
-): Map<string, string> {
-  let next: Map<string, string> | null = null;
-  for (const conv of conversations) {
-    const incoming = conv.assigned_agent_id || undefined;
-    const current = (next ?? prev).get(conv.id);
-    if (current === incoming) continue;
-    if (!next) next = new Map(prev);
-    if (incoming) next.set(conv.id, incoming);
-    else next.delete(conv.id);
-  }
-  return next ?? prev;
-}
-
-/**
- * The color for a given conversation, derived from the same
- * `assignedAgentMap` + `profiles` pair everywhere it's used — Inbox and
- * Pipeline must never compute this independently (they'd risk disagreeing
- * on the same lead's color).
+ * The color for a given conversation, derived from an `assignedAgentMap` +
+ * `profiles` pair (used by Pipeline cards whose rows don't embed the full
+ * conversation). Delegates to {@link colorForAssignedAgent} so Inbox and
+ * Pipeline always agree on the same lead's color.
  */
 export function colorForConversation(
   conversationId: string | null | undefined,
@@ -128,8 +127,5 @@ export function colorForConversation(
   profiles: Profile[],
 ): ResponderColor {
   if (!conversationId) return "gray";
-  const agentId = assignedAgentMap.get(conversationId);
-  if (!agentId) return "gray";
-  const profile = profiles.find((p) => p.user_id === agentId);
-  return resolveResponderColor(profile);
+  return colorForAssignedAgent(assignedAgentMap.get(conversationId), profiles);
 }

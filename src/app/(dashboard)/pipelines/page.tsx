@@ -4,7 +4,10 @@ import { useState, useEffect, useRef, useCallback } from "react";
 import { createClient } from "@/lib/supabase/client";
 import type { Pipeline, PipelineStage, Deal } from "@/types";
 import { DEAL_SELECT, normalizeDeals } from "@/lib/pipelines/deals";
-import { colorForConversation, fetchAssignedAgentMap } from "@/lib/responder-color";
+import {
+  colorForConversation,
+  fetchAssignedAgentMapForConversations,
+} from "@/lib/responder-color";
 import {
   PipelineBoard,
   type DealPositionUpdate,
@@ -162,28 +165,32 @@ export default function PipelinesPage() {
   const loadDeals = useCallback(
     async (pipelineId: string) => {
       // The "last internal responder" indicator bar needs, for every
-      // deal, its conversation's persistently assigned agent — fetched
-      // here as one extra aggregate query (not per-card) and merged in,
-      // using the exact same `colorForConversation` the Inbox uses so a
-      // lead's card shows the same color in both places (see AGENTS task).
-      const [{ data }, { data: profiles }, assignedAgentMap] =
-        await Promise.all([
-          supabase
-            .from("deals")
-            .select(DEAL_SELECT)
-            .eq("pipeline_id", pipelineId)
-            // Archived deals live off the active board entirely
-            // (migration 067) — the archived view fetches them
-            // separately via loadArchivedDeals below.
-            .is("archived_at", null)
-            .order("position", { ascending: true }),
-          supabase.from("profiles").select("*"),
-          fetchAssignedAgentMap(supabase).catch((error) => {
-            console.error("Failed to load assigned agents:", error);
-            return new Map<string, string>();
-          }),
-        ]);
-      return normalizeDeals(data ?? []).map((deal) => ({
+      // loaded deal, its conversation's persistently assigned agent —
+      // fetched strictly for the loaded deals' conversation IDs (no
+      // global scan of all conversations) and resolved with the exact
+      // same `colorForConversation` helper so Inbox and Pipeline always
+      // agree on the same lead's color.
+      const [{ data }, { data: profiles }] = await Promise.all([
+        supabase
+          .from("deals")
+          .select(DEAL_SELECT)
+          .eq("pipeline_id", pipelineId)
+          // Archived deals live off the active board entirely
+          // (migration 067) — the archived view fetches them
+          // separately via loadArchivedDeals below.
+          .is("archived_at", null)
+          .order("position", { ascending: true }),
+        supabase.from("profiles").select("*"),
+      ]);
+      const normalizedDeals = normalizeDeals(data ?? []);
+      const assignedAgentMap = await fetchAssignedAgentMapForConversations(
+        supabase,
+        normalizedDeals.map((d) => d.conversation_id),
+      ).catch((error) => {
+        console.error("Failed to load assigned agents:", error);
+        return new Map<string, string>();
+      });
+      return normalizedDeals.map((deal) => ({
         ...deal,
         responder_color: colorForConversation(
           deal.conversation_id,

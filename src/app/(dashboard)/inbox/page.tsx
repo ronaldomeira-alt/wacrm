@@ -9,11 +9,7 @@ import {
   normalizeConversation,
 } from "@/lib/inbox/conversations";
 import type { Conversation, Message, Contact, ConversationStatus, Profile } from "@/types";
-import {
-  fetchAssignedAgentMap,
-  mergeLoadedAssignedAgents,
-  syncAssignedAgentInMap,
-} from "@/lib/responder-color";
+import { applyFirstResponderToConversations } from "@/lib/responder-color";
 import { useRealtime } from "@/hooks/use-realtime";
 import { useAuth } from "@/hooks/use-auth";
 import { ConversationList } from "@/components/inbox/conversation-list";
@@ -225,21 +221,10 @@ function InboxPageInner() {
 
   /**
    * Team profiles (for the Inbox "Atendente" filter and to resolve the
-   * responder-indicator color) and, for every conversation, the user id
-   * of its persistently assigned agent (`conversations.assigned_agent_id`
-   * — set once, by whoever replies first; changed only by a manual
-   * transfer). Both are account-scoped by RLS. The map is seeded from a
-   * single aggregate query (`fetchAssignedAgentMap`, no per-card query)
-   * and kept live by the same message-INSERT realtime events that
-   * already patch `last_message_text` below, plus an optimistic patch on
-   * send (handleNewMessage) for instant feedback — both only ever ADD a
-   * conversation's first entry, never overwrite an existing one, so a
-   * later reply from a different agent can't flip the color.
+   * responder-indicator color from each loaded conversation's own
+   * `assigned_agent_id`). Account-scoped by RLS.
    */
   const [profiles, setProfiles] = useState<Profile[]>([]);
-  const [assignedAgentMap, setAssignedAgentMap] = useState<
-    Map<string, string>
-  >(new Map());
 
   useEffect(() => {
     const supabase = createClient();
@@ -252,22 +237,6 @@ function InboxPageInner() {
       cancelled = true;
     };
   }, []);
-
-  useEffect(() => {
-    const supabase = createClient();
-    let cancelled = false;
-    (async () => {
-      try {
-        const map = await fetchAssignedAgentMap(supabase);
-        if (!cancelled) setAssignedAgentMap(map);
-      } catch (error) {
-        console.error("Failed to load assigned agents:", error);
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [resyncToken]);
 
   /**
    * Whether the desktop contact sidebar (tags / deals / notes) is shown.
@@ -371,9 +340,6 @@ function InboxPageInner() {
           setConversations((prev) =>
             mergeHydratedConversation(prev, fetched, getPlatformProfile())
           );
-          setAssignedAgentMap((prev) =>
-            syncAssignedAgentInMap(prev, fetched.id, fetched.assigned_agent_id)
-          );
           return fetched;
         } finally {
           hydratingConvPromisesRef.current.delete(convId);
@@ -432,21 +398,6 @@ function InboxPageInner() {
       const newMsg = event.new;
 
       if (event.eventType === "INSERT") {
-        // Keep the "assigned agent" map live — only the FIRST agent
-        // message on a conversation assigns it (server-side, see
-        // sendMessageToConversation); mirror that here by never
-        // overwriting an id the map already has, so a later reply from
-        // a different teammate can't flip the color client-side either.
-        if (newMsg.sender_type === "agent" && newMsg.sender_id) {
-          const senderId = newMsg.sender_id;
-          setAssignedAgentMap((prev) => {
-            if (prev.has(newMsg.conversation_id)) return prev;
-            const next = new Map(prev);
-            next.set(newMsg.conversation_id, senderId);
-            return next;
-          });
-        }
-
         // Add to messages if it belongs to active conversation
         appendCachedMessage(newMsg.conversation_id, newMsg);
         if (
@@ -480,7 +431,8 @@ function InboxPageInner() {
           });
         }
 
-        // Update conversation list preview and order
+        // Update conversation list preview, order, and first-responder ownership
+        // (mirrors server-side `UPDATE ... WHERE assigned_agent_id IS NULL`).
         setConversations((prev) => {
           const res = applyMessageToConversationList(
             prev,
@@ -491,8 +443,27 @@ function InboxPageInner() {
           if (res.needsHydrate) {
             hydrateConversation(newMsg.conversation_id);
           }
+          if (newMsg.sender_type === "agent" && newMsg.sender_id) {
+            return applyFirstResponderToConversations(
+              res.conversations,
+              newMsg.conversation_id,
+              newMsg.sender_id
+            );
+          }
           return res.conversations;
         });
+        if (
+          newMsg.sender_type === "agent" &&
+          newMsg.sender_id &&
+          activeConversation?.id === newMsg.conversation_id
+        ) {
+          const senderId = newMsg.sender_id;
+          setActiveConversation((prev) =>
+            prev && !prev.assigned_agent_id
+              ? { ...prev, assigned_agent_id: senderId }
+              : prev
+          );
+        }
       }
 
       if (event.eventType === "UPDATE") {
@@ -547,11 +518,6 @@ function InboxPageInner() {
       const conv = event.new;
 
       if (event.eventType === "INSERT") {
-        if ("assigned_agent_id" in conv) {
-          setAssignedAgentMap((prev) =>
-            syncAssignedAgentInMap(prev, conv.id, conv.assigned_agent_id)
-          );
-        }
         if (!knownConvIdsRef.current.has(conv.id)) {
           knownConvIdsRef.current.add(conv.id);
           setConversations((prev) =>
@@ -562,11 +528,6 @@ function InboxPageInner() {
       }
 
       if (event.eventType === "UPDATE") {
-        if ("assigned_agent_id" in conv) {
-          setAssignedAgentMap((prev) =>
-            syncAssignedAgentInMap(prev, conv.id, conv.assigned_agent_id)
-          );
-        }
         setConversations((prev) => {
           const res = applyConversationUpdate(
             prev,
@@ -803,7 +764,6 @@ function InboxPageInner() {
   const handleConversationsLoaded = useCallback(
     (loaded: Conversation[]) => {
       setConversations(loaded);
-      setAssignedAgentMap((prev) => mergeLoadedAssignedAgents(prev, loaded));
       // Fast-path: if the initial list already contains `?c=<id>`, select it immediately
       if (
         deepLinkConvId &&
@@ -1001,21 +961,21 @@ function InboxPageInner() {
         return [...prev, msg];
       });
     }
-    // Optimistic color update: the realtime echo for the sender's own
-    // send round-trips through the DB, so patch the map immediately
-    // rather than waiting for it (mirrors the optimistic message bubble
-    // itself, which message-thread.tsx already shows before the send
-    // resolves). Runs regardless of which conversation is currently
-    // open — this only feeds the conversation-list responder-color
-    // indicator, not the open thread's message list.
+    // Optimistic color update: patch `assigned_agent_id` directly on the
+    // loaded conversation immediately (only when still unassigned, matching
+    // the server-side first-responder rule).
     if (msg.sender_type === "agent" && msg.sender_id) {
       const senderId = msg.sender_id;
-      setAssignedAgentMap((prev) => {
-        if (prev.has(msg.conversation_id)) return prev;
-        const next = new Map(prev);
-        next.set(msg.conversation_id, senderId);
-        return next;
-      });
+      setConversations((prev) =>
+        applyFirstResponderToConversations(prev, msg.conversation_id, senderId)
+      );
+      if (msg.conversation_id === activeConversationIdRef.current) {
+        setActiveConversation((prev) =>
+          prev && !prev.assigned_agent_id
+            ? { ...prev, assigned_agent_id: senderId }
+            : prev
+        );
+      }
     }
   }, []);
 
@@ -1038,12 +998,16 @@ function InboxPageInner() {
     const first = msgs[0];
     if (first.sender_type === "agent" && first.sender_id) {
       const senderId = first.sender_id;
-      setAssignedAgentMap((prev) => {
-        if (prev.has(first.conversation_id)) return prev;
-        const next = new Map(prev);
-        next.set(first.conversation_id, senderId);
-        return next;
-      });
+      setConversations((prev) =>
+        applyFirstResponderToConversations(prev, first.conversation_id, senderId)
+      );
+      if (first.conversation_id === activeConversationIdRef.current) {
+        setActiveConversation((prev) =>
+          prev && !prev.assigned_agent_id
+            ? { ...prev, assigned_agent_id: senderId }
+            : prev
+        );
+      }
     }
   }, []);
 
@@ -1237,15 +1201,6 @@ function InboxPageInner() {
             : prev
         );
       }
-      // A manual transfer is the one legitimate way to change the
-      // responder color after it's been set — unlike the optimistic
-      // patches above, this DOES overwrite an existing entry.
-      setAssignedAgentMap((prev) => {
-        const next = new Map(prev);
-        if (assignedAgentId) next.set(conversationId, assignedAgentId);
-        else next.delete(conversationId);
-        return next;
-      });
     },
     [activeConversation]
   );
@@ -1343,7 +1298,6 @@ function InboxPageInner() {
             resyncToken={resyncToken}
             initialFilter={initialInboxFilter}
             profiles={profiles}
-            assignedAgentMap={assignedAgentMap}
             onRequestDelete={handleRequestDeleteConversation}
             onRequestBlock={handleRequestBlockConversation}
             onMarkUnread={handleMarkUnread}
