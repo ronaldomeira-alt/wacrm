@@ -1,5 +1,5 @@
 import { describe, expect, it, afterEach } from "vitest";
-import { getPlatformProfile } from "./platform-profile";
+import { getPlatformProfile, isIosStandalonePwa } from "./platform-profile";
 
 describe("getPlatformProfile", () => {
   const originalWindow = global.window;
@@ -43,5 +43,62 @@ describe("getPlatformProfile", () => {
     expect(profile.maxCachedMessagesPerConv).toBe(30);
     expect(profile.allowOlderHistoryLoad).toBe(false);
     expect(profile.aggressiveResourceCleanup).toBe(true);
+  });
+});
+
+describe("isIosStandalonePwa (strict iPhone standalone PWA isolation)", () => {
+  const originalWindow = global.window;
+
+  afterEach(() => {
+    global.window = originalWindow;
+  });
+
+  function mockWin(ua: string, opts: { navStandalone?: boolean; mediaStandalone?: boolean; search?: string } = {}) {
+    global.window = {
+      navigator: {
+        userAgent: ua,
+        ...(opts.navStandalone !== undefined ? { standalone: opts.navStandalone } : {}),
+      },
+      matchMedia: (q: string) => ({
+        matches: q === "(display-mode: standalone)" ? Boolean(opts.mediaStandalone) : false,
+      }),
+      location: { search: opts.search ?? "" },
+    } as unknown as Window & typeof globalThis;
+  }
+
+  it("returns true for installed iPhone PWA via navigator.standalone", () => {
+    mockWin("Mozilla/5.0 (iPhone; CPU iPhone OS 18_2 like Mac OS X) AppleWebKit/605.1.15", {
+      navStandalone: true,
+    });
+    expect(isIosStandalonePwa()).toBe(true);
+  });
+
+  it("returns true for installed iPhone PWA via display-mode: standalone", () => {
+    mockWin("Mozilla/5.0 (iPhone; CPU iPhone OS 18_2 like Mac OS X) AppleWebKit/605.1.15", {
+      mediaStandalone: true,
+    });
+    expect(isIosStandalonePwa()).toBe(true);
+  });
+
+  it("returns false for iPhone Safari outside standalone PWA", () => {
+    mockWin("Mozilla/5.0 (iPhone; CPU iPhone OS 18_2 like Mac OS X) AppleWebKit/605.1.15 Version/18.2 Mobile/15E148 Safari/604.1", {
+      navStandalone: false,
+      mediaStandalone: false,
+    });
+    expect(isIosStandalonePwa()).toBe(false);
+  });
+
+  it("returns false for Desktop browsers (even if standalone PWA)", () => {
+    mockWin("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36", {
+      mediaStandalone: true,
+    });
+    expect(isIosStandalonePwa()).toBe(false);
+  });
+
+  it("returns false for Android browsers and Android standalone PWAs", () => {
+    mockWin("Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 Chrome/131.0.0.0 Mobile Safari/537.36", {
+      mediaStandalone: true,
+    });
+    expect(isIosStandalonePwa()).toBe(false);
   });
 });

@@ -1,5 +1,9 @@
 import { describe, it, expect } from "vitest";
 import {
+  dedupeForwardRecipients,
+  matchesForwardRecipientQuery,
+  normalizeForwardPhoneDigits,
+  normalizeForwardSearchText,
   sortForwardRecipients,
   type ForwardContactRecipient,
 } from "./forward-recipients";
@@ -178,5 +182,47 @@ describe("sortForwardRecipients", () => {
       "contact-ana", // no conv 'A'
       "contact-bruno", // no conv 'B'
     ]);
+  });
+});
+
+describe("forward recipient search normalization & deduplication", () => {
+  it("matches names case-insensitively and accent-insensitively", () => {
+    expect(normalizeForwardSearchText("  João Conceição  ")).toBe("joao conceicao");
+    expect(
+      matchesForwardRecipientQuery({ name: "João Conceição", phone: "5583999990000" }, "joao"),
+    ).toBe(true);
+    expect(
+      matchesForwardRecipientQuery({ name: "Paulo Souto", phone: "5511910745225" }, "paulo"),
+    ).toBe(true);
+    expect(
+      matchesForwardRecipientQuery({ name: "Paulo Souto", phone: "5511910745225" }, "PAULO SOUTO"),
+    ).toBe(true);
+  });
+
+  it("matches formatted and partial phone numbers", () => {
+    expect(normalizeForwardPhoneDigits("+55 (11) 91074-5225")).toBe("5511910745225");
+    expect(
+      matchesForwardRecipientQuery({ name: "Paulo Souto", phone: "5511910745225" }, "(11) 91074-5225"),
+    ).toBe(true);
+    expect(
+      matchesForwardRecipientQuery({ name: "Paulo Souto", phone: "5511910745225" }, "91074-5225"),
+    ).toBe(true);
+  });
+
+  it("deduplicates contacts keeping the most recent conversation timestamp", () => {
+    const deduped = dedupeForwardRecipients([
+      {
+        id: "c-1",
+        name: "Paulo Souto",
+        conversation: { id: "conv-old", last_message_at: "2026-10-01T10:00:00.000Z" },
+      },
+      {
+        id: "c-1",
+        name: "Paulo Souto",
+        conversation: { id: "conv-new", last_message_at: "2026-12-30T16:47:56.000Z" },
+      },
+    ]);
+    expect(deduped).toHaveLength(1);
+    expect(deduped[0].conversation?.id).toBe("conv-new");
   });
 });

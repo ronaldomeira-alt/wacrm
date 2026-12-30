@@ -1,10 +1,9 @@
 "use client";
 
-import { useState, useEffect, useMemo, useCallback } from "react";
+import { useState, useEffect, useMemo, useCallback, useRef } from "react";
 import { useTranslations } from "next-intl";
 import { toast } from "sonner";
-import { Search, Loader2 } from "lucide-react";
-import { createClient } from "@/lib/supabase/client";
+import { Search, Loader2, AlertCircle } from "lucide-react";
 import {
   Dialog,
   DialogContent,
@@ -17,10 +16,7 @@ import { Input } from "@/components/ui/input";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Button } from "@/components/ui/button";
 import type { Message } from "@/types";
-import {
-  sortForwardRecipients,
-  type ForwardContactRecipient,
-} from "@/lib/inbox/forward-recipients";
+import type { ForwardContactRecipient } from "@/lib/inbox/forward-recipients";
 
 interface ForwardMessageDialogProps {
   /** The message being forwarded. Null hides the dialog. */
@@ -47,10 +43,23 @@ interface ForwardResult {
   error?: string;
 }
 
+interface RecipientsResponse {
+  mode: "recent" | "search";
+  recipients: ForwardContactRecipient[];
+  hasMore: boolean;
+}
+
+const SEARCH_DEBOUNCE_MS = 250;
+
 /**
  * "Encaminhar" — pick one or more existing CRM contacts to re-send the
- * selected message to. Each target's conversation is found-or-created
- * server-side (`/api/whatsapp/forward`), same as any other outbound send.
+ * selected message(s) to.
+ *
+ * Initial suggestions load up to 50 distinct contacts ordered by
+ * `conversations.last_message_at DESC` via `/api/whatsapp/forward/recipients`.
+ * Typing a query searches the full eligible account base server-side (with
+ * debounce and out-of-order response protection) without loading the entire
+ * contact table into the browser.
  */
 export function ForwardMessageDialog({
   message,
@@ -64,70 +73,118 @@ export function ForwardMessageDialog({
     () => (messages && messages.length > 0 ? messages : message ? [message] : []),
     [messages, message],
   );
-  const [contacts, setContacts] = useState<ForwardContactRecipient[]>([]);
+  const [recentContacts, setRecentContacts] = useState<ForwardContactRecipient[]>([]);
+  const [displayedContacts, setDisplayedContacts] = useState<ForwardContactRecipient[]>([]);
   const [loadingContacts, setLoadingContacts] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [search, setSearch] = useState("");
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [sending, setSending] = useState(false);
+  const [retryCounter, setRetryCounter] = useState(0);
 
-  // Reset selection/search and (re)load the contact list every time the
-  // dialog opens — cheap enough not to bother caching across opens.
+  // Monotonic sequence guard against out-of-order async responses
+  const requestSeqRef = useRef(0);
+  const recentLoadedRef = useRef(false);
+
+  const fetchRecipients = useCallback(
+    async (query: string, signal: AbortSignal): Promise<RecipientsResponse> => {
+      const params = new URLSearchParams();
+      if (query.trim()) params.set("q", query.trim());
+      if (currentContactId) params.set("currentContactId", currentContactId);
+      const url = `/api/whatsapp/forward/recipients${params.toString() ? `?${params.toString()}` : ""}`;
+      const res = await fetch(url, { signal, cache: "no-store" });
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status}`);
+      }
+      return (await res.json()) as RecipientsResponse;
+    },
+    [currentContactId],
+  );
+
+  // Reset state and fetch the 50 most recent suggestions whenever the dialog opens.
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      recentLoadedRef.current = false;
+      return;
+    }
     setSelectedIds([]);
     setSearch("");
+    setLoadError(null);
     setLoadingContacts(true);
-    let cancelled = false;
-    const supabase = createClient();
-    (async () => {
-      const { data, error } = await supabase
-        .from("contacts")
-        .select("id, name, phone, avatar_url, blocked_at, conversations(id, last_message_at)")
-        .is("blocked_at", null);
-      if (cancelled) return;
-      if (error) {
-        console.error("Failed to load contacts for forward:", error.message);
-      }
-      const rawList = (data ?? []) as Array<{
-        id: string;
-        name: string | null;
-        phone: string | null;
-        avatar_url: string | null;
-        conversations?: Array<{ id: string; last_message_at: string | null }> | { id: string; last_message_at: string | null } | null;
-      }>;
-      const mapped: ForwardContactRecipient[] = rawList.map((c) => {
-        const rawConvs = c.conversations;
-        const conv = Array.isArray(rawConvs) ? rawConvs[0] : rawConvs;
-        return {
-          id: c.id,
-          name: c.name,
-          phone: c.phone,
-          avatar_url: c.avatar_url,
-          conversation: conv
-            ? { id: conv.id, last_message_at: conv.last_message_at }
-            : null,
-        };
+
+    const reqId = ++requestSeqRef.current;
+    const controller = new AbortController();
+
+    fetchRecipients("", controller.signal)
+      .then((data) => {
+        if (controller.signal.aborted || reqId !== requestSeqRef.current) return;
+        recentLoadedRef.current = true;
+        setRecentContacts(data.recipients);
+        setDisplayedContacts(data.recipients);
+        setLoadError(null);
+        setLoadingContacts(false);
+      })
+      .catch((err) => {
+        if (controller.signal.aborted || reqId !== requestSeqRef.current) return;
+        console.error("Failed to load recent contacts for forward:", err);
+        setLoadError("load_failed");
+        setLoadingContacts(false);
       });
-      setContacts(mapped);
-      setLoadingContacts(false);
-    })();
+
     return () => {
-      cancelled = true;
+      controller.abort();
     };
-  }, [open]);
+  }, [open, fetchRecipients]);
 
-  const sortedContacts = useMemo(() => {
-    return sortForwardRecipients(contacts, currentContactId);
-  }, [contacts, currentContactId]);
+  // Global server-side search with debounce + out-of-order protection.
+  // Clearing the search input restores the 50 recent suggestions immediately.
+  useEffect(() => {
+    if (!open) return;
+    const trimmed = search.trim();
 
-  const filtered = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    if (!q) return sortedContacts;
-    return sortedContacts.filter(
-      (c) =>
-        c.name?.toLowerCase().includes(q) || c.phone?.toLowerCase().includes(q),
-    );
-  }, [sortedContacts, search]);
+    if (!trimmed) {
+      if (recentLoadedRef.current && retryCounter === 0) {
+        setDisplayedContacts(recentContacts);
+        setLoadError(null);
+        setLoadingContacts(false);
+        return;
+      }
+      if (!recentLoadedRef.current && retryCounter === 0) {
+        // Initial load effect is already running
+        return;
+      }
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      const reqId = ++requestSeqRef.current;
+      setLoadingContacts(true);
+      setLoadError(null);
+
+      fetchRecipients(trimmed, controller.signal)
+        .then((data) => {
+          if (controller.signal.aborted || reqId !== requestSeqRef.current) return;
+          if (!trimmed) {
+            recentLoadedRef.current = true;
+            setRecentContacts(data.recipients);
+          }
+          setDisplayedContacts(data.recipients);
+          setLoadError(null);
+          setLoadingContacts(false);
+        })
+        .catch((err) => {
+          if (controller.signal.aborted || reqId !== requestSeqRef.current) return;
+          console.error("Failed to search contacts for forward:", err);
+          setLoadError("load_failed");
+          setLoadingContacts(false);
+        });
+    }, trimmed ? SEARCH_DEBOUNCE_MS : 0);
+
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [open, search, retryCounter, recentContacts, fetchRecipients]);
 
   const toggle = useCallback((id: string) => {
     setSelectedIds((prev) =>
@@ -141,25 +198,24 @@ export function ForwardMessageDialog({
     try {
       let successCount = 0;
       let failCount = 0;
+      const uniqueSelectedIds = Array.from(new Set(selectedIds));
       // Sequential, not Promise.all — same call, same endpoint, same
       // request shape as a single-message forward, just repeated once
       // per message so an album forwards as its individual messages
       // (never a single combined API call) and lands in the order the
-      // album itself is in. Mirrors the project's established
-      // one-at-a-time convention for multi-item sends (e.g. the
-      // composer's own multi-file upload).
+      // album itself is in.
       for (const target of targets) {
         const res = await fetch("/api/whatsapp/forward", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             message_id: target.id,
-            contact_ids: selectedIds,
+            contact_ids: uniqueSelectedIds,
           }),
         });
         const data = await res.json().catch(() => ({}));
         if (!res.ok) {
-          failCount += selectedIds.length;
+          failCount += uniqueSelectedIds.length;
           continue;
         }
         const results = (data.results ?? []) as ForwardResult[];
@@ -203,16 +259,29 @@ export function ForwardMessageDialog({
         </div>
 
         {loadingContacts ? (
-          <div className="flex justify-center py-8">
+          <div className="flex justify-center py-8" role="status" aria-live="polite">
             <Loader2 className="h-5 w-5 animate-spin text-muted-foreground" />
           </div>
-        ) : filtered.length === 0 ? (
+        ) : loadError ? (
+          <div className="flex flex-col items-center justify-center gap-2 py-8 text-center">
+            <AlertCircle className="h-5 w-5 text-destructive" />
+            <p className="text-sm text-muted-foreground">{t("toastFailed")}</p>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => setRetryCounter((n) => n + 1)}
+            >
+              Tentar novamente
+            </Button>
+          </div>
+        ) : displayedContacts.length === 0 ? (
           <p className="py-8 text-center text-sm text-muted-foreground">
             {t("noContacts")}
           </p>
         ) : (
           <div className="max-h-72 space-y-1 overflow-y-auto rounded-lg border border-border p-2">
-            {filtered.map((c) => {
+            {displayedContacts.map((c) => {
               const label = c.name || c.phone || t("unknownContact");
               return (
                 <label
