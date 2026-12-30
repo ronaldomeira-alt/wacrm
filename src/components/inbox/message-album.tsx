@@ -23,6 +23,7 @@ import { MessageReactions } from "./message-reactions";
 import { MediaLightbox } from "./media-lightbox";
 import { FailedMediaViewer } from "./failed-media-viewer";
 import { ForwardMessageDialog } from "./forward-message-dialog";
+import { useIsIosStandalonePwa } from "@/lib/platform/platform-profile";
 import { VideoAlbumViewer } from "./video-album-viewer";
 import { calculateAlbumProgress } from "@/lib/inbox/optimistic-album";
 
@@ -491,6 +492,7 @@ function MessageAlbumComponent({
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
   const [videoDialogIndex, setVideoDialogIndex] = useState<number | null>(null);
   const [selected, setSelected] = useState(false);
+  const isIosStandalone = useIsIosStandalonePwa();
   const [forwardOpen, setForwardOpen] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [failedViewerOpen, setFailedViewerOpen] = useState(false);
@@ -782,41 +784,94 @@ function MessageAlbumComponent({
           {/* Selection action bar — reuses the exact same reply/forward/
               delete mechanisms MessageActions already wires up for a
               single message, just triggered from this album-specific
-              long-press instead of the hover toolbar/context menu. */}
-          {selected && (
-            <div className="mt-1.5 flex items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => {
-                  onReply(first);
-                  setSelected(false);
-                }}
-                className="flex h-7 items-center gap-1 rounded-full border border-border bg-popover px-2.5 text-[11px] text-popover-foreground hover:bg-muted"
+              long-press instead of the hover toolbar/context menu.
+              Exclusive unified bar variant for installed iPhone PWA
+              (iOS standalone); all other platforms preserve the original
+              pill buttons untouched. */}
+          {selected &&
+            (isIosStandalone ? (
+              <div
+                role="toolbar"
+                aria-label={tActions("openMenu")}
+                data-testid="ios-pwa-selection-bar"
+                className="mt-2.5 flex w-full max-w-full items-stretch overflow-hidden rounded-[14px] border border-border/75 bg-popover/95 dark:border-white/10 dark:bg-zinc-900/95"
               >
-                <CornerUpLeft className="h-3 w-3" />
-                {tActions("reply")}
-              </button>
-              <button
-                type="button"
-                onClick={() => setForwardOpen(true)}
-                className="flex h-7 items-center gap-1 rounded-full border border-border bg-popover px-2.5 text-[11px] text-popover-foreground hover:bg-muted"
-              >
-                <Forward className="h-3 w-3" />
-                {tActions("forward")}
-              </button>
-              {isAgent && (
                 <button
                   type="button"
-                  onClick={handleDeleteAlbum}
-                  disabled={deleting}
-                  className="flex h-7 items-center gap-1 rounded-full border border-border bg-popover px-2.5 text-[11px] text-destructive hover:bg-destructive/10 disabled:opacity-50"
+                  onClick={() => {
+                    onReply(first);
+                    setSelected(false);
+                  }}
+                  className="flex min-h-[56px] min-w-[44px] flex-1 flex-col items-center justify-center gap-1 px-2 py-2 text-foreground/90 transition-colors active:bg-muted/70 dark:text-zinc-100 dark:active:bg-white/10"
                 >
-                  <Trash2 className="h-3 w-3" />
-                  {tActions("deleteMessage")}
+                  <CornerUpLeft className="h-[18px] w-[18px] shrink-0" strokeWidth={1.9} />
+                  <span className="whitespace-nowrap text-[11.5px] font-medium leading-none">
+                    {tActions("reply")}
+                  </span>
                 </button>
-              )}
-            </div>
-          )}
+                <span aria-hidden className="my-2.5 w-px shrink-0 bg-border/60 dark:bg-white/10" />
+                <button
+                  type="button"
+                  onClick={() => setForwardOpen(true)}
+                  className="flex min-h-[56px] min-w-[44px] flex-1 flex-col items-center justify-center gap-1 px-2 py-2 text-blue-600 transition-colors active:bg-blue-500/10 dark:text-blue-400"
+                >
+                  <Forward className="h-[18px] w-[18px] shrink-0" strokeWidth={1.9} />
+                  <span className="whitespace-nowrap text-[11.5px] font-medium leading-none">
+                    {tActions("forward")}
+                  </span>
+                </button>
+                {isAgent && (
+                  <>
+                    <span aria-hidden className="my-2.5 w-px shrink-0 bg-border/60 dark:bg-white/10" />
+                    <button
+                      type="button"
+                      onClick={handleDeleteAlbum}
+                      disabled={deleting}
+                      aria-label={tActions("deleteMessage")}
+                      className="flex min-h-[56px] min-w-[44px] flex-1 flex-col items-center justify-center gap-1 px-2 py-2 text-red-600 transition-colors active:bg-red-500/10 disabled:opacity-50 dark:text-red-400"
+                    >
+                      <Trash2 className="h-[18px] w-[18px] shrink-0" strokeWidth={1.9} />
+                      <span className="whitespace-nowrap text-[11.5px] font-medium leading-none">
+                        {tActions("deleteConfirmButton")}
+                      </span>
+                    </button>
+                  </>
+                )}
+              </div>
+            ) : (
+              <div className="mt-1.5 flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    onReply(first);
+                    setSelected(false);
+                  }}
+                  className="flex h-7 items-center gap-1 rounded-full border border-border bg-popover px-2.5 text-[11px] text-popover-foreground hover:bg-muted"
+                >
+                  <CornerUpLeft className="h-3 w-3" />
+                  {tActions("reply")}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setForwardOpen(true)}
+                  className="flex h-7 items-center gap-1 rounded-full border border-border bg-popover px-2.5 text-[11px] text-popover-foreground hover:bg-muted"
+                >
+                  <Forward className="h-3 w-3" />
+                  {tActions("forward")}
+                </button>
+                {isAgent && (
+                  <button
+                    type="button"
+                    onClick={handleDeleteAlbum}
+                    disabled={deleting}
+                    className="flex h-7 items-center gap-1 rounded-full border border-border bg-popover px-2.5 text-[11px] text-destructive hover:bg-destructive/10 disabled:opacity-50"
+                  >
+                    <Trash2 className="h-3 w-3" />
+                    {tActions("deleteMessage")}
+                  </button>
+                )}
+              </div>
+            ))}
 
           {reactions && reactions.length > 0 && (
             <MessageReactions

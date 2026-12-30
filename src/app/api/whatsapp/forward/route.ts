@@ -58,6 +58,17 @@ export async function POST(request: Request) {
       )
     }
 
+    // Defensive deduplication so a recipient can never receive duplicate forwards.
+    const uniqueContactIds = Array.from(
+      new Set(contact_ids.filter((id): id is string => typeof id === 'string' && id.length > 0)),
+    )
+    if (uniqueContactIds.length === 0) {
+      return NextResponse.json(
+        { error: 'message_id and a non-empty contact_ids array are required' },
+        { status: 400 },
+      )
+    }
+
     // Load the source message, scoped to the caller's account via its
     // conversation (mirrors the account check on every other route here
     // rather than relying on RLS alone).
@@ -84,13 +95,13 @@ export async function POST(request: Request) {
       .from('contacts')
       .select('id')
       .eq('account_id', accountId)
-      .in('id', contact_ids)
+      .in('id', uniqueContactIds)
 
     if (contactsError) {
       return NextResponse.json({ error: 'Failed to verify contacts' }, { status: 500 })
     }
     const validContactIds = new Set((contactRows ?? []).map((c) => c.id))
-    const unknownIds = contact_ids.filter((id) => !validContactIds.has(id))
+    const unknownIds = uniqueContactIds.filter((id) => !validContactIds.has(id))
     if (unknownIds.length > 0) {
       return NextResponse.json(
         { error: `Contact(s) not found: ${unknownIds.join(', ')}` },
@@ -194,7 +205,7 @@ export async function POST(request: Request) {
     // Dispatch to each target — independent outcomes, so one contact's
     // failure (e.g. an invalid/unreachable number) doesn't block the rest.
     const results = await Promise.all(
-      contact_ids.map(async (contactId) => {
+      uniqueContactIds.map(async (contactId) => {
         try {
           const conversationId = await findOrCreateConversation(
             supabase,

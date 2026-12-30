@@ -115,3 +115,64 @@ export function usePlatformProfile(): PlatformProfile {
 
   return profile;
 }
+
+/**
+ * Strictly detects whether the app is running as an installed PWA on iPhone/iPod
+ * (iOS standalone mode). Intentionally returns `false` for:
+ * - Desktop browsers (Windows / macOS / Linux)
+ * - Android browsers and Android PWAs
+ * - Regular Safari / Chrome / Firefox tabs on iPhone outside standalone PWA
+ *
+ * Supports an explicit `?ios_pwa=1` / `?ios_pwa=0` query override for QA and
+ * automated visual testing.
+ */
+export function isIosStandalonePwa(): boolean {
+  if (typeof window === "undefined") {
+    return false;
+  }
+
+  try {
+    const urlParams = new URLSearchParams(window.location.search);
+    const override = urlParams.get("ios_pwa");
+    if (override === "1" || override === "true") return true;
+    if (override === "0" || override === "false") return false;
+  } catch {
+    // Ignore URL parsing issues
+  }
+
+  const ua = window.navigator.userAgent || "";
+  if (/Android/i.test(ua)) return false;
+  const isIPhoneOrIPod = /iPhone|iPod/i.test(ua);
+  if (!isIPhoneOrIPod) return false;
+
+  const navStandalone =
+    "standalone" in window.navigator &&
+    Boolean((window.navigator as unknown as { standalone?: boolean }).standalone);
+  const mediaStandalone =
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(display-mode: standalone)").matches;
+
+  return navStandalone || mediaStandalone;
+}
+
+/**
+ * React hook for strict iOS standalone PWA detection, reacting to
+ * `(display-mode: standalone)` changes when supported.
+ */
+export function useIsIosStandalonePwa(): boolean {
+  const [standalone, setStandalone] = useState<boolean>(() => isIosStandalonePwa());
+
+  useEffect(() => {
+    const update = () => setStandalone(isIosStandalonePwa());
+    update();
+
+    if (typeof window.matchMedia !== "function") return;
+    const mq = window.matchMedia("(display-mode: standalone)");
+    if (typeof mq.addEventListener === "function") {
+      mq.addEventListener("change", update);
+      return () => mq.removeEventListener("change", update);
+    }
+  }, []);
+
+  return standalone;
+}
