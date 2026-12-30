@@ -14,7 +14,7 @@ import { cn } from "@/lib/utils";
 import { useAuth } from "@/hooks/use-auth";
 import {
   RESPONDER_COLOR_CLASS,
-  colorForConversation,
+  colorForAssignedAgent,
   type ResponderColor,
 } from "@/lib/responder-color";
 import type { Conversation, ConversationStatus, Profile, Tag } from "@/types";
@@ -76,11 +76,8 @@ interface ConversationListProps {
    */
   initialFilter?: InboxFilter;
   /** Team profiles — builds the "Atendente" filter and resolves the
-   *  responder-indicator color (with `assignedAgentMap`). */
+   *  responder-indicator color from each conversation's `assigned_agent_id`. */
   profiles: Profile[];
-  /** Conversation id → user id of its persistently assigned agent
-   *  (`conversations.assigned_agent_id`). See `src/lib/responder-color.ts`. */
-  assignedAgentMap: Map<string, string>;
   /** Opens the shared delete-lead confirmation for this conversation's
    *  contact — the parent owns the dialog since it also needs to clear
    *  activeConversation if the deleted one was open. */
@@ -147,7 +144,6 @@ export function ConversationList({
   resyncToken = 0,
   initialFilter,
   profiles,
-  assignedAgentMap,
   onRequestDelete,
   onRequestBlock,
   onMarkUnread,
@@ -756,9 +752,8 @@ export function ConversationList({
                 onMarkReviewed={handleMarkReviewed}
                 onTogglePinned={handleTogglePinned}
                 t={t}
-                responderColor={colorForConversation(
-                  conv.id,
-                  assignedAgentMap,
+                responderColor={colorForAssignedAgent(
+                  conv.assigned_agent_id,
                   profiles
                 )}
               />
