@@ -412,7 +412,9 @@
       "pin": "Fixar",
       "unpin": "Desafixar",
       "delete": "Excluir",
-      "block": "Bloquear lead"
+      "block": "Bloquear lead",
+      "loadMore": "Carregar mais conversas",
+      "loadingMore": "Carregando..."
     },
     "messageThread": {
       "backToConversations": "Voltar às conversas",

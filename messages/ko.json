@@ -412,7 +412,9 @@
       "pin": "고정",
       "unpin": "고정 해제",
       "delete": "삭제",
-      "block": "리드 차단"
+      "block": "리드 차단",
+      "loadMore": "대화 더 불러오기",
+      "loadingMore": "불러오는 중..."
     },
     "messageThread": {
       "backToConversations": "대화 목록으로 돌아가기",

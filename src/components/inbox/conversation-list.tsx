@@ -3,13 +3,11 @@
 import { useState, useEffect, useCallback, useMemo, useRef, memo } from "react";
 import { createClient } from "@/lib/supabase/client";
 import {
-  CONVERSATION_SELECT,
-  loadUnansweredConversationIds,
+  DESKTOP_INBOX_PAGE_SIZE,
   markConversationReviewed,
   matchesContactFilters,
-  normalizeConversations,
-  searchConversationIdsByMessageText,
 } from "@/lib/inbox/conversations";
+import type { ResyncMode } from "@/lib/inbox/resync-controller";
 import { cn } from "@/lib/utils";
 import { useAuth } from "@/hooks/use-auth";
 import {
@@ -60,14 +58,23 @@ interface ConversationListProps {
   activeConversationId: string | null;
   onSelect: (conversation: Conversation) => void;
   conversations: Conversation[];
-  onConversationsLoaded: (conversations: Conversation[]) => void;
+  onConversationsLoaded: (
+    conversations: Conversation[],
+    options?: { mode?: "replace" | "append" | "delta"; syncedAt?: string | null },
+  ) => void;
   /**
-   * Increment to force the fetch effect below to refire. The parent
-   * bumps this on realtime reconnect / tab visibility → visible so the
-   * list catches up on any events sent while the WS was disconnected
-   * or the tab was throttled. Optional so existing callers keep working.
+   * Increment to trigger a controlled resync (realtime reconnect, prolonged
+   * inactivity, or cooldown-gated visibility return). Optional so existing
+   * callers keep working.
    */
   resyncToken?: number;
+  /** Resync mode paired with `resyncToken` (`incremental` uses `updatedSince`). */
+  resyncMode?: ResyncMode;
+  /** ISO timestamp for incremental resyncs (`updatedSince`). */
+  resyncSince?: string | null;
+  /** Notifies the parent whenever a list fetch completes so the resync
+   *  controller can track data freshness accurately. */
+  onSynced?: (syncedAtMs: number) => void;
   /**
    * Applied as the initial filter — the dashboard's "Leads Não
    * Respondidos" card drill-through (`/inbox?filter=unanswered`).
@@ -142,6 +149,9 @@ export function ConversationList({
   conversations,
   onConversationsLoaded,
   resyncToken = 0,
+  resyncMode = "full",
+  resyncSince = null,
+  onSynced,
   initialFilter,
   profiles,
   onRequestDelete,
@@ -155,27 +165,13 @@ export function ConversationList({
   const { user } = useAuth();
 
   const [search, setSearch] = useState("");
-  // Conversation ids whose message *history* (not just the cached
-  // last-message text below) contains the current search term —
-  // fetched server-side, debounced, and unioned into the local filter
-  // below. Empty until a search of 2+ chars has actually resolved.
-  const [messageMatchIds, setMessageMatchIds] = useState<Set<string>>(
-    new Set(),
-  );
-  // The dropdown that used to set this manually is gone from this screen
-  // (WACRM inbox redesign task) — `filter` is now seeded once from the
-  // dashboard's `?filter=unanswered` deep link (`initialFilter`) and
-  // still drives `filtered` below; nothing on this screen calls a setter
-  // for it anymore.
+  const [debouncedSearch, setDebouncedSearch] = useState("");
   const [filter] = useState<InboxFilter>(initialFilter ?? "all");
   const [loading, setLoading] = useState(true);
-  // Ids currently matching the "unanswered" rule (same RPC the
-  // dashboard's "Leads Não Respondidos" count uses — see
-  // loadUnansweredConversationIds). Only fetched while that filter is
-  // selected, and re-fetched whenever any conversation's last message
-  // or status changes (unansweredSignature below) so replying to a
-  // lead promptly drops it out of the filtered list.
-  const [unansweredIds, setUnansweredIds] = useState<Set<string>>(new Set());
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [hasMore, setHasMore] = useState(false);
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [serverNeedsReviewCount, setServerNeedsReviewCount] = useState<number | null>(null);
   // Contact-based filters (issue #272). Tags use OR logic (a conversation
   // matches if its contact carries any selected tag), consistent with
   // Broadcast audience filtering. Company is an exact match on the field.
@@ -183,111 +179,267 @@ export function ConversationList({
   const [selectedTagIds, setSelectedTagIds] = useState<string[]>([]);
   const [selectedCompany, setSelectedCompany] = useState<string | null>(null);
 
-  // WhatsApp-style "Todas / Não lidas / Sem supervisão" toggle, kept
-  // independent of the Status dropdown above (open/pending/closed/
-  // unanswered) — the two combine via AND like every other filter
-  // here, not a replacement for it. "all" is a no-op; "unread" mirrors
-  // the Status dropdown's own "unread" option so either control gets
-  // you there. "needs_review" is the "Sem supervisão" queue
-  // (conversations.needs_review) — a different axis from read/unread,
-  // see its doc comment in @/types.
+  // WhatsApp-style "Todas / Não lidas / Sem supervisão" toggle.
   const [readFilter, setReadFilter] = useState<
     "all" | "unread" | "needs_review"
   >("all");
-  // "Atendente" — filters by the lead's assigned responsible
-  // (`assigned_agent_id`), NOT by who last replied (that's the
-  // indicator bar's job, a different concept — see AGENTS task).
-  // "all" is a no-op; otherwise a `profiles.user_id`.
+  // "Atendente" — filters by the lead's assigned responsible (`assigned_agent_id`).
   const [attendantFilter, setAttendantFilter] = useState<string>("all");
 
-  // Keep the latest callback in a ref so the fetch effect below can
-  // have a stable, empty-dep identity. Previously the fetch useCallback
-  // depended on `onConversationsLoaded`, which depends on the parent's
-  // `deepLinkConvId` — so every URL change (including one the parent
-  // triggered via router.replace after a click) caused a fresh
-  // conversations fetch. That extra refetch was the trigger for the
-  // deep-link auto-select running a second time and wiping the active
-  // thread's messages.
-  // Mutation lives in an effect (not render) per React 19's refs rule;
-  // the fetch runs once on mount so it's fine to read the slightly
-  // older value — the very next render updates the ref for any
-  // subsequent async completion.
+  // Keep latest callbacks in refs so fetch effects never refire when parent
+  // callback identities change on URL updates (see issue #206).
   const onConversationsLoadedRef = useRef(onConversationsLoaded);
+  const onSyncedRef = useRef(onSynced);
   useEffect(() => {
     onConversationsLoadedRef.current = onConversationsLoaded;
+    onSyncedRef.current = onSynced;
   });
 
+  // Track whether the viewport uses the mobile/PWA 50-conversation policy.
+  const isMobileCappedRef = useRef<boolean>(false);
+  const loadMoreInFlightRef = useRef<boolean>(false);
+  const fetchAbortRef = useRef<AbortController | null>(null);
+  const lastHandledResyncTokenRef = useRef<number>(resyncToken);
+  const loadMoreSentinelRef = useRef<HTMLDivElement | null>(null);
+
+  // Debounce search (300ms) so server-side global search fires once the
+  // agent pauses typing, never on every keystroke.
   useEffect(() => {
-    const supabase = createClient();
+    const trimmed = search.trim();
+    if (trimmed.length < 2) return;
+    const timer = setTimeout(() => {
+      setDebouncedSearch(trimmed);
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [search]);
+
+  const buildQueryParams = useCallback(
+    (opts: {
+      cursor?: string | null;
+      updatedSince?: string | null;
+      includeMeta?: boolean;
+      limit: number;
+    }) => {
+      const params = new URLSearchParams();
+      params.set("limit", String(opts.limit));
+      if (opts.cursor) params.set("cursor", opts.cursor);
+      if (opts.updatedSince) params.set("updatedSince", opts.updatedSince);
+      if (opts.includeMeta) params.set("includeMeta", "1");
+      if (filter !== "all") params.set("filter", filter);
+      if (readFilter !== "all") params.set("readFilter", readFilter);
+      if (attendantFilter !== "all") params.set("attendant", attendantFilter);
+      if (selectedTagIds.length > 0) params.set("tagIds", selectedTagIds.join(","));
+      if (selectedCompany) params.set("company", selectedCompany);
+      if (debouncedSearch.length >= 2) params.set("q", debouncedSearch);
+      return params;
+    },
+    [filter, readFilter, attendantFilter, selectedTagIds, selectedCompany, debouncedSearch],
+  );
+
+  const hasActiveServerFilter =
+    filter !== "all" ||
+    readFilter !== "all" ||
+    attendantFilter !== "all" ||
+    selectedTagIds.length > 0 ||
+    selectedCompany !== null ||
+    debouncedSearch.length >= 2;
+
+  // Initial load + server-side filter/search changes + controlled resyncs.
+  useEffect(() => {
+    const profile = getPlatformProfile();
+    const isMobileCapped = Boolean(profile.maxInboxLeads);
+    isMobileCappedRef.current = isMobileCapped;
+    const pageLimit = profile.maxInboxLeads ?? DESKTOP_INBOX_PAGE_SIZE;
+
+    const isResyncTriggered = resyncToken !== lastHandledResyncTokenRef.current;
+    lastHandledResyncTokenRef.current = resyncToken;
+
+    const canUseIncremental =
+      isResyncTriggered &&
+      resyncMode === "incremental" &&
+      Boolean(resyncSince) &&
+      !hasActiveServerFilter;
+
+    // Cancel any obsolete in-flight list request so stale responses never win.
+    fetchAbortRef.current?.abort();
+    const controller = new AbortController();
+    fetchAbortRef.current = controller;
+
     let cancelled = false;
 
     (async () => {
-      const profile = getPlatformProfile();
-      let query = supabase
-        .from("conversations")
-        .select(CONVERSATION_SELECT)
-        .order("last_message_at", { ascending: false });
-
-      if (profile.maxInboxLeads) {
-        query = query.limit(profile.maxInboxLeads);
+      if (!isResyncTriggered) {
+        setLoading(true);
       }
-
-      const { data, error } = await query;
-
-      if (cancelled) return;
-
-      if (error) {
-        // Supabase errors have non-enumerable properties — log fields explicitly
-        console.error("Failed to fetch conversations:", {
-          message: error.message,
-          details: error.details,
-          hint: error.hint,
-          code: error.code,
+      try {
+        const params = buildQueryParams({
+          limit: pageLimit,
+          updatedSince: canUseIncremental ? resyncSince : null,
+          includeMeta: true,
         });
-        setLoading(false);
-        return;
-      }
 
-      onConversationsLoadedRef.current(normalizeConversations(data ?? []));
-      setLoading(false);
+        const res = await fetch(`/api/inbox/conversations?${params.toString()}`, {
+          method: "GET",
+          credentials: "same-origin",
+          signal: controller.signal,
+        });
+
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status}`);
+        }
+
+        const payload = (await res.json()) as {
+          conversations?: Conversation[];
+          hasMore?: boolean;
+          nextCursor?: string | null;
+          requiresFullRefresh?: boolean;
+          needsReviewCount?: number;
+          syncedAt?: string;
+        };
+
+        if (cancelled) return;
+
+        // If an incremental delta exceeded the server cap, fall back cleanly
+        // to a standard first-page fetch.
+        if (canUseIncremental && payload.requiresFullRefresh) {
+          const fullParams = buildQueryParams({
+            limit: pageLimit,
+            includeMeta: true,
+          });
+          const fullRes = await fetch(
+            `/api/inbox/conversations?${fullParams.toString()}`,
+            {
+              method: "GET",
+              credentials: "same-origin",
+              signal: controller.signal,
+            },
+          );
+          if (!fullRes.ok) throw new Error(`HTTP ${fullRes.status}`);
+          const fullPayload = (await fullRes.json()) as {
+            conversations?: Conversation[];
+            hasMore?: boolean;
+            nextCursor?: string | null;
+            needsReviewCount?: number;
+            syncedAt?: string;
+          };
+          if (cancelled) return;
+          if (typeof fullPayload.needsReviewCount === "number") {
+            setServerNeedsReviewCount(fullPayload.needsReviewCount);
+          }
+          setHasMore(!isMobileCapped && Boolean(fullPayload.hasMore));
+          setNextCursor(!isMobileCapped ? (fullPayload.nextCursor ?? null) : null);
+          onConversationsLoadedRef.current(fullPayload.conversations ?? [], {
+            mode: "replace",
+            syncedAt: fullPayload.syncedAt ?? null,
+          });
+          onSyncedRef.current?.(Date.now());
+          setLoading(false);
+          return;
+        }
+
+        if (typeof payload.needsReviewCount === "number") {
+          setServerNeedsReviewCount(payload.needsReviewCount);
+        }
+
+        if (canUseIncremental) {
+          const deltas = payload.conversations ?? [];
+          if (deltas.length > 0) {
+            onConversationsLoadedRef.current(deltas, {
+              mode: "delta",
+              syncedAt: payload.syncedAt ?? null,
+            });
+          }
+        } else {
+          setHasMore(!isMobileCapped && Boolean(payload.hasMore));
+          setNextCursor(!isMobileCapped ? (payload.nextCursor ?? null) : null);
+          onConversationsLoadedRef.current(payload.conversations ?? [], {
+            mode: isResyncTriggered && !hasActiveServerFilter ? "delta" : "replace",
+            syncedAt: payload.syncedAt ?? null,
+          });
+        }
+
+        onSyncedRef.current?.(Date.now());
+        setLoading(false);
+      } catch (error) {
+        if (cancelled || (error instanceof Error && error.name === "AbortError")) {
+          return;
+        }
+        console.error("Failed to fetch conversations:", error);
+        setLoading(false);
+      }
     })();
 
     return () => {
       cancelled = true;
+      controller.abort();
     };
-    // `resyncToken` is included so the parent can force a refetch when
-    // the realtime channel reconnects or the tab regains focus — catches
-    // up on any events sent while the WS was disconnected or throttled.
-  }, [resyncToken]);
+  }, [
+    buildQueryParams,
+    hasActiveServerFilter,
+    resyncToken,
+    resyncMode,
+    resyncSince,
+  ]);
 
-  // Search-inside-messages — debounced (300ms) so this fires once the
-  // agent pauses typing, not on every keystroke, and skipped entirely
-  // below 2 chars to avoid a near-match-everything query. Local name/
-  // phone/last-message filtering (in `filtered` below) stays instant;
-  // this just unions in any additional conversations once it resolves.
-  useEffect(() => {
-    const trimmed = search.trim();
-    if (trimmed.length < 2) {
-      // eslint-disable-next-line react-hooks/set-state-in-effect
-      setMessageMatchIds(new Set());
-      return;
-    }
-    let cancelled = false;
-    const timer = setTimeout(() => {
-      const supabase = createClient();
-      searchConversationIdsByMessageText(supabase, trimmed)
-        .then((ids) => {
-          if (!cancelled) setMessageMatchIds(ids);
-        })
-        .catch((error) => {
-          console.error("Failed to search message content:", error);
+  // Progressive desktop pagination: fetches the next keyset page without
+  // touching mobile/PWA's 50-conversation policy.
+  const handleLoadMore = useCallback(async () => {
+    if (isMobileCappedRef.current) return;
+    if (!hasMore || !nextCursor || loadMoreInFlightRef.current) return;
+
+    loadMoreInFlightRef.current = true;
+    setLoadingMore(true);
+    try {
+      const params = buildQueryParams({
+        limit: DESKTOP_INBOX_PAGE_SIZE,
+        cursor: nextCursor,
+        includeMeta: false,
+      });
+      const res = await fetch(`/api/inbox/conversations?${params.toString()}`, {
+        method: "GET",
+        credentials: "same-origin",
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const payload = (await res.json()) as {
+        conversations?: Conversation[];
+        hasMore?: boolean;
+        nextCursor?: string | null;
+        syncedAt?: string;
+      };
+      const nextRows = payload.conversations ?? [];
+      setHasMore(Boolean(payload.hasMore));
+      setNextCursor(payload.nextCursor ?? null);
+      if (nextRows.length > 0) {
+        onConversationsLoadedRef.current(nextRows, {
+          mode: "append",
+          syncedAt: payload.syncedAt ?? null,
         });
-    }, 300);
-    return () => {
-      cancelled = true;
-      clearTimeout(timer);
-    };
-  }, [search]);
+      }
+    } catch (error) {
+      console.error("Failed to load more conversations:", error);
+    } finally {
+      loadMoreInFlightRef.current = false;
+      setLoadingMore(false);
+    }
+  }, [buildQueryParams, hasMore, nextCursor]);
+
+  // Auto-load next page as the desktop user approaches the bottom of the list.
+  useEffect(() => {
+    if (isMobileCappedRef.current || !hasMore || loading) return;
+    const node = loadMoreSentinelRef.current;
+    if (!node || typeof IntersectionObserver === "undefined") return;
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          void handleLoadMore();
+        }
+      },
+      { rootMargin: "240px" },
+    );
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [hasMore, loading, handleLoadMore]);
 
   // Tag definitions for the filter picker — loaded once so labels/colours
   // stay stable regardless of which conversations happen to be loaded.
@@ -303,41 +455,7 @@ export function ConversationList({
     };
   }, []);
 
-  // Changes whenever any conversation's last message, status, or
-  // unread_count changes — all three are exactly what can flip a
-  // conversation in or out of the "unanswered" rule (migration 061 added
-  // unread_count > 0 to it), so this is the signal to refetch that set.
-  // Opening a conversation resets unread_count to 0 in local state
-  // immediately (see inbox/page.tsx), which is what makes that alone
-  // enough to drop a lead out of "Não Respondidos" without a reply.
-  const unansweredSignature = useMemo(
-    () =>
-      conversations
-        .map((c) => `${c.id}:${c.last_message_at ?? ""}:${c.status}:${c.unread_count}`)
-        .join("|"),
-    [conversations],
-  );
-
-  useEffect(() => {
-    if (filter !== "unanswered") return;
-    let cancelled = false;
-    (async () => {
-      try {
-        const supabase = createClient();
-        const ids = await loadUnansweredConversationIds(supabase);
-        if (!cancelled) setUnansweredIds(ids);
-      } catch (error) {
-        console.error("Failed to load unanswered conversations:", error);
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [filter, unansweredSignature]);
-
-  // Company options are derived from the loaded conversations — there's no
-  // separate companies table, and only companies with a live conversation
-  // are worth offering as an inbox filter.
+  // Company options derived from loaded conversations.
   const companies = useMemo(() => {
     const set = new Set<string>();
     for (const c of conversations) {
@@ -353,18 +471,17 @@ export function ConversationList({
     return m;
   }, [tags]);
 
-  // "Sem supervisão" tab counter — counts CONVERSATIONS, not messages,
-  // and independent of the currently-applied filters/search (mirrors
-  // how each row's own unread badge is a standalone signal, not a
-  // filtered count). Closed and blocked conversations are excluded,
-  // same as the filter above and the base blocked-contact exclusion.
-  const needsReviewCount = useMemo(
+  // Exact count from server (immune to pagination and 1,000-row limits),
+  // falling back to local count before the first response arrives.
+  const localNeedsReviewCount = useMemo(
     () =>
       conversations.filter(
         (c) => c.needs_review && c.status !== "closed" && !c.contact?.blocked_at
       ).length,
     [conversations]
   );
+  const needsReviewCount =
+    serverNeedsReviewCount !== null ? serverNeedsReviewCount : localNeedsReviewCount;
 
   const filtered = useMemo(() => {
     // Blocked contacts never show in the Inbox, regardless of any other
@@ -373,9 +490,7 @@ export function ConversationList({
 
     if (filter === "unread") {
       result = result.filter((c) => c.unread_count > 0);
-    } else if (filter === "unanswered") {
-      result = result.filter((c) => unansweredIds.has(c.id));
-    } else if (filter !== "all") {
+    } else if (filter !== "all" && filter !== "unanswered") {
       result = result.filter((c) => c.status === filter);
     }
 
@@ -392,8 +507,6 @@ export function ConversationList({
     if (readFilter === "unread") {
       result = result.filter((c) => c.unread_count > 0);
     } else if (readFilter === "needs_review") {
-      // Closed conversations never belong in the review queue, same
-      // exclusion "unanswered" already applies above.
       result = result.filter((c) => c.needs_review && c.status !== "closed");
     }
 
@@ -401,28 +514,21 @@ export function ConversationList({
       result = result.filter((c) => c.assigned_agent_id === attendantFilter);
     }
 
-    if (search.trim()) {
-      const q = search.toLowerCase();
+    // While typing (<2 chars or during the 300ms debounce before server search
+    // resolves), keep local matching snappy. Once `debouncedSearch === search.trim()`,
+    // the server response already covers global name/phone/last-message/history matches.
+    const trimmedSearch = search.trim();
+    if (trimmedSearch && trimmedSearch !== debouncedSearch) {
+      const q = trimmedSearch.toLowerCase();
       result = result.filter((c) => {
         const name = c.contact?.name?.toLowerCase() ?? "";
         const phone = c.contact?.phone?.toLowerCase() ?? "";
         const lastMsg = c.last_message_text?.toLowerCase() ?? "";
-        // messageMatchIds covers the rest of the conversation's history
-        // (searchConversationIdsByMessageText) — name/phone/last-message
-        // stay instant/local, this just widens the match once it resolves.
-        return (
-          name.includes(q) ||
-          phone.includes(q) ||
-          lastMsg.includes(q) ||
-          messageMatchIds.has(c.id)
-        );
+        return name.includes(q) || phone.includes(q) || lastMsg.includes(q);
       });
     }
 
-    // Pinned conversations float to the top, same as WhatsApp — the only
-    // visible effect of the swipe/right-click "Fixar" action. Stable sort
-    // (Array#sort is guaranteed stable) so relative order within each
-    // group is otherwise untouched.
+    // Pinned conversations float to the top while preserving chronological order.
     return [...result].sort(
       (a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0)
     );
@@ -430,10 +536,9 @@ export function ConversationList({
     conversations,
     filter,
     search,
-    messageMatchIds,
+    debouncedSearch,
     selectedTagIds,
     selectedCompany,
-    unansweredIds,
     readFilter,
     attendantFilter,
   ]);
@@ -453,7 +558,11 @@ export function ConversationList({
 
   const handleSearchChange = useCallback(
     (e: React.ChangeEvent<HTMLInputElement>) => {
-      setSearch(e.target.value);
+      const next = e.target.value;
+      setSearch(next);
+      if (next.trim().length < 2) {
+        setDebouncedSearch("");
+      }
     },
     []
   );
@@ -496,6 +605,9 @@ export function ConversationList({
       if (!user?.id) return;
       const supabase = createClient();
       await markConversationReviewed(supabase, conv.id, user.id);
+      setServerNeedsReviewCount((prev) =>
+        prev !== null ? Math.max(0, prev - 1) : prev,
+      );
       onMarkReviewed(conv.id);
     },
     [user, onMarkReviewed]
@@ -758,6 +870,23 @@ export function ConversationList({
                 )}
               />
             ))}
+            {hasMore && (
+              <div
+                ref={loadMoreSentinelRef}
+                className="flex items-center justify-center border-t border-border/50 px-3 py-3"
+              >
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  disabled={loadingMore}
+                  onClick={() => void handleLoadMore()}
+                  className="h-8 w-full text-xs text-muted-foreground hover:text-foreground"
+                >
+                  {loadingMore ? t("loadingMore") : t("loadMore")}
+                </Button>
+              </div>
+            )}
           </div>
         )}
       </ScrollArea>

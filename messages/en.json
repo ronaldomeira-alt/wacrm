@@ -412,7 +412,9 @@
       "pin": "Pin",
       "unpin": "Unpin",
       "delete": "Delete",
-      "block": "Block lead"
+      "block": "Block lead",
+      "loadMore": "Load more conversations",
+      "loadingMore": "Loading..."
     },
     "messageThread": {
       "backToConversations": "Back to conversations",

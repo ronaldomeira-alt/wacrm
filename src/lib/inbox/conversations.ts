@@ -10,6 +10,271 @@ import type { Conversation, Contact, Tag } from "@/types";
 export const CONVERSATION_SELECT =
   "*, contact:contacts(*, contact_tags(tags(*)))";
 
+/**
+ * Lightweight list projection for Inbox pagination (Onda 1 — DEM-049).
+ * Deliberately omits heavy detail-only columns — notably `ctwa_referral`
+ * (~1 KB JSONB/row) and `ai_handoff_summary` (~180–320 B/row) — plus internal
+ * AI processing lock columns. Full details are hydrated on demand when a
+ * conversation is opened via {@link CONVERSATION_SELECT}.
+ */
+const CONVERSATION_LIST_COLUMNS = [
+  "id",
+  "user_id",
+  "account_id",
+  "contact_id",
+  "status",
+  "assigned_agent_id",
+  "last_message_text",
+  "last_message_at",
+  "unread_count",
+  "pinned",
+  "needs_review",
+  "property_id",
+  "ai_autoreply_disabled",
+  "ai_transfer_status",
+  "ai_transfer_reason",
+  "ai_transfer_at",
+  "ai_reply_count",
+  "ctwa_fep_started_at",
+  "ctwa_fep_expires_at",
+  "ctwa_fep_active",
+  "last_reviewed_at",
+  "last_reviewed_by",
+  "created_at",
+  "updated_at",
+].join(",");
+
+const CONTACT_LIST_COLUMNS = [
+  "id",
+  "user_id",
+  "account_id",
+  "phone",
+  "phone_normalized",
+  "name",
+  "email",
+  "company",
+  "avatar_url",
+  "has_purchased",
+  "archived_at",
+  "blocked_at",
+  "paused_at",
+  "is_personal_whatsapp",
+  "ai_score",
+  "created_at",
+  "updated_at",
+  "contact_tags(tags(id,user_id,name,color,created_at))",
+].join(",");
+
+export const CONVERSATION_LIST_SELECT = `${CONVERSATION_LIST_COLUMNS},contact:contacts(${CONTACT_LIST_COLUMNS})`;
+
+/**
+ * Same lightweight projection as {@link CONVERSATION_LIST_SELECT}, using an
+ * inner join on `contacts` so blocked contacts (`contact.blocked_at IS NULL`)
+ * and company filters can be pushed down cleanly into SQL without wasting
+ * page slots.
+ */
+export const CONVERSATION_LIST_INNER_SELECT = `${CONVERSATION_LIST_COLUMNS},contact:contacts!inner(${CONTACT_LIST_COLUMNS})`;
+
+/**
+ * Initial desktop page size: covers ~7–8 full scroll viewports (~76px/row),
+ * keeps immediate headroom for pinned/recent conversations, and cuts initial
+ * payload by ~98% compared to loading all 1,000+ conversations.
+ */
+export const DESKTOP_INBOX_PAGE_SIZE = 60;
+export const MOBILE_INBOX_PAGE_SIZE = 50;
+export const MAX_INBOX_PAGE_SIZE = 100;
+export const INBOX_DELTA_LIMIT = 100;
+
+export interface InboxPageCursor {
+  pinned: boolean;
+  last_message_at: string | null;
+  id: string;
+}
+
+const UUID_REGEX =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export function isValidUuid(value: string): boolean {
+  return UUID_REGEX.test(value);
+}
+
+export function encodeInboxCursor(cursor: InboxPageCursor): string {
+  return Buffer.from(JSON.stringify(cursor), "utf8").toString("base64url");
+}
+
+export function decodeInboxCursor(raw: string | null): InboxPageCursor | null {
+  if (!raw || raw.length > 256) return null;
+  try {
+    const parsed = JSON.parse(
+      Buffer.from(raw, "base64url").toString("utf8"),
+    ) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== "object") return null;
+    if (typeof parsed.pinned !== "boolean") return null;
+    if (typeof parsed.id !== "string" || !isValidUuid(parsed.id)) return null;
+    let lastMessageAt: string | null = null;
+    if (parsed.last_message_at !== null) {
+      if (typeof parsed.last_message_at !== "string") return null;
+      const ms = Date.parse(parsed.last_message_at);
+      if (!Number.isFinite(ms)) return null;
+      // Canonical ISO string removes any special characters before PostgREST filter assembly.
+      lastMessageAt = new Date(ms).toISOString();
+    }
+    return {
+      pinned: parsed.pinned,
+      last_message_at: lastMessageAt,
+      id: parsed.id,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Builds a PostgREST `.or(...)` filter for strict keyset pagination matching:
+ * `ORDER BY pinned DESC NULLS LAST, last_message_at DESC NULLS LAST, id DESC`.
+ *
+ * Every interpolated value has already been validated (boolean, canonical ISO
+ * timestamp, or strict UUID) so filter injection is impossible.
+ */
+export function buildKeysetCursorOrFilter(cursor: InboxPageCursor): string {
+  const { pinned, last_message_at: ts, id } = cursor;
+
+  if (pinned) {
+    if (ts !== null) {
+      return [
+        "pinned.eq.false",
+        "pinned.is.null",
+        `and(pinned.eq.true,last_message_at.lt.${ts})`,
+        `and(pinned.eq.true,last_message_at.eq.${ts},id.lt.${id})`,
+        "and(pinned.eq.true,last_message_at.is.null)",
+      ].join(",");
+    }
+    return [
+      "pinned.eq.false",
+      "pinned.is.null",
+      `and(pinned.eq.true,last_message_at.is.null,id.lt.${id})`,
+    ].join(",");
+  }
+
+  // Cursor is already in the unpinned section (`pinned = false` or `pinned IS NULL`).
+  if (ts !== null) {
+    return [
+      `and(pinned.eq.false,last_message_at.lt.${ts})`,
+      `and(pinned.eq.false,last_message_at.eq.${ts},id.lt.${id})`,
+      "and(pinned.eq.false,last_message_at.is.null)",
+      `and(pinned.is.null,last_message_at.lt.${ts})`,
+      `and(pinned.is.null,last_message_at.eq.${ts},id.lt.${id})`,
+      "and(pinned.is.null,last_message_at.is.null)",
+    ].join(",");
+  }
+
+  return [
+    `and(pinned.eq.false,last_message_at.is.null,id.lt.${id})`,
+    `and(pinned.is.null,last_message_at.is.null,id.lt.${id})`,
+  ].join(",");
+}
+
+/**
+ * Deterministic Inbox sort matching the SQL order:
+ * `pinned DESC, last_message_at DESC NULLS LAST, id DESC`.
+ */
+export function sortInboxConversations(rows: Conversation[]): Conversation[] {
+  return [...rows].sort((a, b) => {
+    const pinnedDiff = (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0);
+    if (pinnedDiff !== 0) return pinnedDiff;
+
+    const timeA = a.last_message_at ? Date.parse(a.last_message_at) : Number.NEGATIVE_INFINITY;
+    const timeB = b.last_message_at ? Date.parse(b.last_message_at) : Number.NEGATIVE_INFINITY;
+    if (timeA !== timeB) return timeB - timeA;
+
+    return b.id.localeCompare(a.id);
+  });
+}
+
+/**
+ * True when a conversation already carries hydrated detail fields loaded via
+ * {@link CONVERSATION_SELECT} (`ctwa_referral` and `ai_handoff_summary` are
+ * present as values or explicit `null`, rather than `undefined`).
+ */
+export function hasConversationDetail(
+  conversation: Conversation | null | undefined,
+): boolean {
+  if (!conversation) return false;
+  return (
+    Object.prototype.hasOwnProperty.call(conversation, "ctwa_referral") &&
+    Object.prototype.hasOwnProperty.call(conversation, "ai_handoff_summary")
+  );
+}
+
+/**
+ * Preserves already-hydrated detail fields (`ctwa_referral`, `ai_handoff_summary`)
+ * when an incoming lightweight list row updates an existing conversation in memory.
+ */
+export function preserveHydratedDetailFields(
+  existing: Conversation | undefined,
+  incoming: Conversation,
+): Conversation {
+  if (!existing) return incoming;
+  const merged: Conversation = { ...existing, ...incoming };
+  if (
+    !Object.prototype.hasOwnProperty.call(incoming, "ctwa_referral") &&
+    Object.prototype.hasOwnProperty.call(existing, "ctwa_referral")
+  ) {
+    merged.ctwa_referral = existing.ctwa_referral;
+  }
+  if (
+    !Object.prototype.hasOwnProperty.call(incoming, "ai_handoff_summary") &&
+    Object.prototype.hasOwnProperty.call(existing, "ai_handoff_summary")
+  ) {
+    merged.ai_handoff_summary = existing.ai_handoff_summary;
+  }
+  return merged;
+}
+
+/**
+ * Merges incoming paginated or incremental-resync conversations into the current
+ * list without duplicates and without dropping hydrated detail fields.
+ */
+export function mergeConversationPages(
+  existing: Conversation[],
+  incoming: Conversation[],
+  options: {
+    mode: "replace" | "append" | "delta";
+    maxItems?: number | null;
+  },
+): Conversation[] {
+  const existingById = new Map<string, Conversation>();
+  for (const conv of existing) {
+    existingById.set(conv.id, conv);
+  }
+
+  let combined: Conversation[];
+  if (options.mode === "replace") {
+    const dedup = new Map<string, Conversation>();
+    for (const conv of incoming) {
+      dedup.set(conv.id, preserveHydratedDetailFields(existingById.get(conv.id), conv));
+    }
+    combined = Array.from(dedup.values());
+  } else {
+    // Both `append` (next page) and `delta` (incremental resync) merge by id
+    // and keep the canonical deterministic order so realtime updates never
+    // leave duplicates or jump rows out of place.
+    const mergedById = new Map<string, Conversation>(existingById);
+    for (const conv of incoming) {
+      mergedById.set(
+        conv.id,
+        preserveHydratedDetailFields(mergedById.get(conv.id), conv),
+      );
+    }
+    combined = sortInboxConversations(Array.from(mergedById.values()));
+  }
+
+  if (options.maxItems && options.maxItems > 0) {
+    return combined.slice(0, options.maxItems);
+  }
+  return combined;
+}
+
 /** Raw shape returned by {@link CONVERSATION_SELECT} before flattening. */
 type RawContact = Contact & { contact_tags?: { tags: Tag | null }[] };
 type RawConversation = Omit<Conversation, "contact"> & {
