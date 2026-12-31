@@ -6,8 +6,15 @@ import { useTranslations } from "next-intl";
 import { createClient } from "@/lib/supabase/client";
 import {
   CONVERSATION_SELECT,
+  hasConversationDetail,
+  mergeConversationPages,
   normalizeConversation,
+  preserveHydratedDetailFields,
 } from "@/lib/inbox/conversations";
+import {
+  InboxResyncController,
+  type ResyncMode,
+} from "@/lib/inbox/resync-controller";
 import type { Conversation, Message, Contact, ConversationStatus, Profile } from "@/types";
 import { applyFirstResponderToConversations } from "@/lib/responder-color";
 import { useRealtime } from "@/hooks/use-realtime";
@@ -211,13 +218,28 @@ function InboxPageInner() {
     null
   );
   /**
-   * Bumped whenever we want children (ConversationList, MessageThread)
-   * to refetch from the DB — used as a safety net against missed
-   * realtime events. Bumped on WS reconnect and on tab visibility →
-   * visible. The initial mount fetches don't depend on this; they fire
-   * once on conversationId-change as usual.
+   * Controlled resync request (token + mode + optional incremental `since`
+   * cursor). Governed by `InboxResyncController` to enforce visibility
+   * cooldown, burst coalescing on reconnect, and guaranteed refresh after
+   * prolonged inactivity or offline recovery.
    */
-  const [resyncToken, setResyncToken] = useState(0);
+  const [resyncRequest, setResyncRequest] = useState<{
+    token: number;
+    mode: ResyncMode;
+    since: string | null;
+  }>({ token: 0, mode: "full", since: null });
+  const resyncToken = resyncRequest.token;
+  const [resyncController] = useState(() => new InboxResyncController());
+  const dispatchResync = useCallback((mode: ResyncMode, since: string | null = null) => {
+    setResyncRequest((prev) => ({
+      token: prev.token + 1,
+      mode,
+      since,
+    }));
+  }, []);
+  const handleListSynced = useCallback((syncedAtMs: number) => {
+    resyncController.markSynced(syncedAtMs);
+  }, [resyncController]);
 
   /**
    * Team profiles (for the Inbox "Atendente" filter and to resolve the
@@ -302,6 +324,75 @@ function InboxPageInner() {
     for (const c of conversations) next.add(c.id);
     knownConvIdsRef.current = next;
   }, [conversations]);
+
+  // Tracks in-flight on-demand detail hydration (`ctwa_referral`,
+  // `ai_handoff_summary`, full contact fields) when opening a conversation
+  // loaded from the lightweight list projection.
+  const hydratingDetailPromisesRef = useRef<
+    Map<string, Promise<Conversation | null>>
+  >(new Map());
+
+  const hydrateConversationDetail = useCallback(
+    (convId: string): Promise<Conversation | null> => {
+      const existing = hydratingDetailPromisesRef.current.get(convId);
+      if (existing) return existing;
+
+      const promise = (async (): Promise<Conversation | null> => {
+        try {
+          const supabase = createClient();
+          const { data, error } = await supabase
+            .from("conversations")
+            .select(CONVERSATION_SELECT)
+            .eq("id", convId)
+            .maybeSingle();
+          if (error || !data) {
+            if (error) {
+              console.error("Failed to hydrate conversation detail:", {
+                message: error.message,
+                details: error.details,
+                hint: error.hint,
+                code: error.code,
+              });
+            }
+            return null;
+          }
+          const fetched = normalizeConversation(data);
+          // Update in-place in the list without jumping row order or scroll.
+          setConversations((prev) =>
+            prev.map((c) =>
+              c.id === convId
+                ? {
+                    ...c,
+                    ...fetched,
+                    unread_count:
+                      activeConversationIdRef.current === convId
+                        ? 0
+                        : fetched.unread_count,
+                  }
+                : c,
+            ),
+          );
+          if (activeConversationIdRef.current === convId) {
+            setActiveConversation((prev) =>
+              prev && prev.id === convId
+                ? { ...prev, ...fetched, unread_count: 0 }
+                : prev,
+            );
+            if (fetched.contact) {
+              setActiveContact(fetched.contact);
+            }
+          }
+          return fetched;
+        } finally {
+          hydratingDetailPromisesRef.current.delete(convId);
+        }
+      })();
+
+      hydratingDetailPromisesRef.current.set(convId, promise);
+      return promise;
+    },
+    [],
+  );
 
   // Pull the conversation row with its `contact` joined and merge it
   // into state. Needed because Supabase Realtime payloads only carry the
@@ -541,10 +632,11 @@ function InboxPageInner() {
           return res.conversations;
         });
 
-        // Update active conversation if it changed
+        // Update active conversation if it changed, preserving hydrated
+        // detail fields when the realtime payload omits or doesn't include them.
         if (activeConversation && conv.id === activeConversation.id) {
           setActiveConversation((prev) =>
-            prev ? { ...prev, ...conv } : prev
+            prev ? preserveHydratedDetailFields(prev, conv) : prev
           );
         }
       }
@@ -575,35 +667,68 @@ function InboxPageInner() {
    */
   const wasConnectedRef = useRef(false);
   const initialConnectDoneRef = useRef(false);
+  const isConnectedRef = useRef(isConnected);
+  useEffect(() => {
+    isConnectedRef.current = isConnected;
+  }, [isConnected]);
+
   useEffect(() => {
     if (isConnected && !wasConnectedRef.current) {
       // false → true transition
       if (initialConnectDoneRef.current) {
-        setResyncToken((n) => n + 1);
+        const decision = resyncController.evaluateReconnect({
+          source: "realtime_reconnect",
+        });
+        if (decision.shouldResync && decision.mode) {
+          dispatchResync(decision.mode, decision.since ?? null);
+        }
       } else {
         initialConnectDoneRef.current = true;
       }
     }
     wasConnectedRef.current = isConnected;
-  }, [isConnected]);
+  }, [isConnected, dispatchResync, resyncController]);
 
   /**
-   * Refetch when the tab regains focus. Background tabs may have their
-   * WS throttled by the browser even without a full disconnect, so a
-   * visibilitychange → visible is a reliable signal that we may have
-   * missed events. Cheap to fire; the children dedupe on their own.
+   * Controlled visibility and network-online resync (Onda 1 — DEM-049):
+   * - Tracks time spent hidden so quick tab switches while realtime stays
+   *   connected trigger ZERO redundant queries.
+   * - Applies cooldown + incremental `updatedSince` resync on moderate returns.
+   * - Guarantees a full resync after prolonged inactivity (>= 5 min) or
+   *   network recovery (`online`), coalescing simultaneous burst events.
    */
   useEffect(() => {
     const onVisibility = () => {
+      if (document.visibilityState === "hidden") {
+        resyncController.markHidden();
+        return;
+      }
       if (document.visibilityState === "visible") {
-        setResyncToken((n) => n + 1);
+        const decision = resyncController.evaluateVisibilityReturn({
+          isRealtimeConnected: isConnectedRef.current,
+        });
+        if (decision.shouldResync && decision.mode) {
+          dispatchResync(decision.mode, decision.since ?? null);
+        }
       }
     };
+
+    const onOnline = () => {
+      const decision = resyncController.evaluateReconnect({
+        source: "network_online",
+      });
+      if (decision.shouldResync && decision.mode) {
+        dispatchResync(decision.mode, decision.since ?? null);
+      }
+    };
+
     document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("online", onOnline);
     return () => {
       document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("online", onOnline);
     };
-  }, []);
+  }, [dispatchResync, resyncController]);
 
   // Deselect the active conversation and optionally update the browser URL
   const handleCloseConversation = useCallback(
@@ -624,20 +749,26 @@ function InboxPageInner() {
     [buildInboxUrl]
   );
 
-  const openDeepLinkedConversation = useCallback((match: Conversation) => {
-    autoSelectedForDeepLinkRef.current = match.id;
-    setActiveConversation(match);
-    setActiveContact(match.contact ?? null);
-    const cached = getCachedMessages(match.id);
-    setMessages(cached ?? []);
-    if (match.unread_count > 0) {
-      setConversations((prev) =>
-        prev.map((c) =>
-          c.id === match.id ? { ...c, unread_count: 0 } : c,
-        ),
-      );
-    }
-  }, []);
+  const openDeepLinkedConversation = useCallback(
+    (match: Conversation) => {
+      autoSelectedForDeepLinkRef.current = match.id;
+      setActiveConversation(match);
+      setActiveContact(match.contact ?? null);
+      const cached = getCachedMessages(match.id);
+      setMessages(cached ?? []);
+      if (match.unread_count > 0) {
+        setConversations((prev) =>
+          prev.map((c) =>
+            c.id === match.id ? { ...c, unread_count: 0 } : c,
+          ),
+        );
+      }
+      if (!hasConversationDetail(match)) {
+        void hydrateConversationDetail(match.id);
+      }
+    },
+    [hydrateConversationDetail],
+  );
 
   // Resolve `/inbox?c=<id>` even on mobile/iPhone PWA when the target
   // conversation falls outside the top-50 list or before the list finishes
@@ -727,6 +858,9 @@ function InboxPageInner() {
             setActiveContact(match.contact ?? null);
             const cached = getCachedMessages(match.id);
             setMessages(cached ?? []);
+            if (!hasConversationDetail(match)) {
+              void hydrateConversationDetail(match.id);
+            }
             if (shouldAnimateTransition()) {
               if (leaveTimerRef.current) {
                 clearTimeout(leaveTimerRef.current);
@@ -759,11 +893,45 @@ function InboxPageInner() {
     return () => {
       window.removeEventListener("popstate", handlePopState);
     };
-  }, [conversations, handleCloseConversation, hydrateConversation, openDeepLinkedConversation, shouldAnimateTransition]);
+  }, [conversations, handleCloseConversation, hydrateConversation, hydrateConversationDetail, openDeepLinkedConversation, shouldAnimateTransition]);
 
   const handleConversationsLoaded = useCallback(
-    (loaded: Conversation[]) => {
-      setConversations(loaded);
+    (
+      loaded: Conversation[],
+      options?: { mode?: "replace" | "append" | "delta"; syncedAt?: string | null },
+    ) => {
+      const mode = options?.mode ?? "replace";
+      const profile = getPlatformProfile();
+      setConversations((prev) =>
+        mergeConversationPages(prev, loaded, {
+          mode,
+          maxItems: profile.maxInboxLeads,
+        }),
+      );
+
+      // Keep the currently-open conversation synced with any fresh list fields
+      // without dropping already-hydrated detail columns (`ctwa_referral`,
+      // `ai_handoff_summary`) or losing the selection.
+      const currentActiveId = activeConversationIdRef.current;
+      if (currentActiveId) {
+        const updatedActive = loaded.find((c) => c.id === currentActiveId);
+        if (updatedActive) {
+          setActiveConversation((prev) =>
+            prev && prev.id === currentActiveId
+              ? {
+                  ...preserveHydratedDetailFields(prev, updatedActive),
+                  unread_count: 0,
+                }
+              : prev,
+          );
+          if (updatedActive.contact) {
+            setActiveContact((prev) =>
+              prev ? { ...prev, ...updatedActive.contact } : updatedActive.contact ?? null,
+            );
+          }
+        }
+      }
+
       // Fast-path: if the initial list already contains `?c=<id>`, select it immediately
       if (
         deepLinkConvId &&
@@ -809,6 +977,9 @@ function InboxPageInner() {
 
       setActiveConversation(conv);
       setActiveContact(conv.contact ?? null);
+      if (!hasConversationDetail(conv)) {
+        void hydrateConversationDetail(conv.id);
+      }
       const cached = getCachedMessages(conv.id);
       setMessages(cached ?? []);
       if (cached && cached.length > 0) {
@@ -840,7 +1011,7 @@ function InboxPageInner() {
         setInboxTransition("enter");
       }
     },
-    [activeConversation, buildInboxUrl, shouldAnimateTransition]
+    [activeConversation, buildInboxUrl, hydrateConversationDetail, shouldAnimateTransition]
   );
 
   const handleRequestDeleteConversation = useCallback((conv: Conversation) => {
@@ -1296,6 +1467,9 @@ function InboxPageInner() {
             conversations={conversations}
             onConversationsLoaded={handleConversationsLoaded}
             resyncToken={resyncToken}
+            resyncMode={resyncRequest.mode}
+            resyncSince={resyncRequest.since}
+            onSynced={handleListSynced}
             initialFilter={initialInboxFilter}
             profiles={profiles}
             onRequestDelete={handleRequestDeleteConversation}
