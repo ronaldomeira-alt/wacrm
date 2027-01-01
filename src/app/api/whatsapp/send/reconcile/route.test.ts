@@ -13,6 +13,11 @@ const mocks = vi.hoisted(() => ({
   }),
   row: null as Record<string, unknown> | null,
   queryError: null as { message: string } | null,
+  queryResponses: [] as Array<{
+    data: Record<string, unknown> | null;
+    error: { message: string } | null;
+  }>,
+  selectCalls: [] as string[],
 }));
 
 vi.mock("@/lib/auth/account", () => ({
@@ -25,16 +30,24 @@ import { GET } from "./route";
 function makeSupabaseMock() {
   return {
     from: vi.fn(() => ({
-      select: vi.fn(() => ({
-        eq: vi.fn(() => ({
+      select: vi.fn((columns: string) => {
+        mocks.selectCalls.push(columns);
+        return {
           eq: vi.fn(() => ({
-            maybeSingle: vi.fn(async () => ({
-              data: mocks.row,
-              error: mocks.queryError,
+            eq: vi.fn(() => ({
+              maybeSingle: vi.fn(async () => {
+                if (mocks.queryResponses.length > 0) {
+                  return mocks.queryResponses.shift()!;
+                }
+                return {
+                  data: mocks.row,
+                  error: mocks.queryError,
+                };
+              }),
             })),
           })),
-        })),
-      })),
+        };
+      }),
     })),
   };
 }
@@ -44,6 +57,8 @@ describe("GET /api/whatsapp/send/reconcile", () => {
     __resetRateLimitForTests();
     mocks.row = null;
     mocks.queryError = null;
+    mocks.queryResponses = [];
+    mocks.selectCalls = [];
     mocks.requireRole.mockResolvedValue({
       supabase: makeSupabaseMock(),
       accountId: "acct-1",
@@ -64,12 +79,49 @@ describe("GET /api/whatsapp/send/reconcile", () => {
     expect(res.status).toBe(400);
   });
 
+  it("never selects non-existent messages.updated_at in primary or fallback queries", async () => {
+    mocks.queryResponses = [
+      {
+        data: null,
+        error: { message: "column messages.meta_dispatch_started_at does not exist" },
+      },
+      {
+        data: {
+          id: "msg-fallback",
+          status: "delivered",
+          message_id: "wamid.fallback",
+          created_at: new Date().toISOString(),
+        },
+        error: null,
+      },
+    ];
+
+    const res = await GET(
+      new Request("https://crm.test/api/whatsapp/send/reconcile?client_ref=rec-fallback"),
+    );
+    expect(res.status).toBe(200);
+    expect(mocks.selectCalls).toEqual([
+      "id, status, message_id, created_at, meta_dispatch_started_at, conversations!inner(account_id)",
+      "id, status, message_id, created_at, conversations!inner(account_id)",
+    ]);
+    for (const columns of mocks.selectCalls) {
+      expect(columns).not.toContain("updated_at");
+    }
+    const body = await res.json();
+    expect(body).toEqual({
+      state: "confirmed",
+      message_id: "msg-fallback",
+      whatsapp_message_id: "wamid.fallback",
+      status: "delivered",
+    });
+  });
+
   it("returns confirmed when Meta delivery status or message_id exists", async () => {
     mocks.row = {
       id: "msg-1",
       status: "delivered",
       message_id: "wamid.123",
-      updated_at: new Date().toISOString(),
+      created_at: new Date().toISOString(),
     };
 
     const res = await GET(new Request("https://crm.test/api/whatsapp/send/reconcile?client_ref=rec-1"));
@@ -88,11 +140,28 @@ describe("GET /api/whatsapp/send/reconcile", () => {
       id: "msg-2",
       status: "sending",
       message_id: null,
-      updated_at: new Date(Date.now() - 10_000).toISOString(),
+      created_at: new Date(Date.now() - 10_000).toISOString(),
       meta_dispatch_started_at: new Date(Date.now() - 8_000).toISOString(),
     };
 
     const res = await GET(new Request("https://crm.test/api/whatsapp/send/reconcile?client_ref=rec-2"));
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.state).toBe("in_flight");
+  });
+
+  it("returns in_flight when meta_dispatch_started_at is fresh even if created_at is older", async () => {
+    mocks.row = {
+      id: "msg-2b",
+      status: "sending",
+      message_id: null,
+      created_at: new Date(Date.now() - 60_000).toISOString(),
+      meta_dispatch_started_at: new Date(Date.now() - 10_000).toISOString(),
+    };
+
+    const res = await GET(
+      new Request("https://crm.test/api/whatsapp/send/reconcile?client_ref=rec-2b"),
+    );
     expect(res.status).toBe(200);
     const body = await res.json();
     expect(body.state).toBe("in_flight");
@@ -103,7 +172,7 @@ describe("GET /api/whatsapp/send/reconcile", () => {
       id: "msg-3",
       status: "sending",
       message_id: null,
-      updated_at: new Date(Date.now() - 60_000).toISOString(),
+      created_at: new Date(Date.now() - 60_000).toISOString(),
       meta_dispatch_started_at: new Date(Date.now() - 55_000).toISOString(),
     };
 
@@ -128,7 +197,7 @@ describe("GET /api/whatsapp/send/reconcile", () => {
       id: "msg-4",
       status: "sending",
       message_id: null,
-      updated_at: new Date(Date.now() - 60_000).toISOString(),
+      created_at: new Date(Date.now() - 60_000).toISOString(),
       meta_dispatch_started_at: null,
     };
     const resPreDispatch = await GET(

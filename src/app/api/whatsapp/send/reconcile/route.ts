@@ -40,7 +40,6 @@ export async function GET(request: Request) {
       id: string;
       status: string | null;
       message_id: string | null;
-      updated_at?: string | null;
       created_at?: string | null;
       meta_dispatch_started_at?: string | null;
     }
@@ -49,7 +48,7 @@ export async function GET(request: Request) {
     const primary = await supabase
       .from("messages")
       .select(
-        "id, status, message_id, updated_at, created_at, meta_dispatch_started_at, conversations!inner(account_id)",
+        "id, status, message_id, created_at, meta_dispatch_started_at, conversations!inner(account_id)",
       )
       .eq("client_ref", clientRef)
       .eq("conversations.account_id", accountId)
@@ -58,7 +57,7 @@ export async function GET(request: Request) {
     if (primary.error && isMissingDispatchColumn(primary.error)) {
       const fallback = await supabase
         .from("messages")
-        .select("id, status, message_id, updated_at, created_at, conversations!inner(account_id)")
+        .select("id, status, message_id, created_at, conversations!inner(account_id)")
         .eq("client_ref", clientRef)
         .eq("conversations.account_id", accountId)
         .maybeSingle();
@@ -103,7 +102,7 @@ export async function GET(request: Request) {
     }
 
     if (row.status === "sending") {
-      const ts = row.updated_at || row.created_at || "";
+      const ts = row.meta_dispatch_started_at || row.created_at || "";
       const parsedTs = ts ? Date.parse(ts) : NaN;
       const ageMs = Number.isFinite(parsedTs) ? Math.max(0, Date.now() - parsedTs) : 0;
 
